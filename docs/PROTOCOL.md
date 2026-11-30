@@ -1,24 +1,24 @@
-# TP-Link Kasa local protocols
+# TP-Link Kasa Local Protocols
 
-This document describes every local network interface this plugin uses to talk to TP-Link
-Kasa devices, in enough detail to write a driver in any language. Nothing here needs the
-TP-Link cloud at runtime; cameras only need the Kasa account email and password, which they
-check locally.
+This document describes the local network interfaces used by TP-Link Kasa devices in enough detail
+to write a driver in any language. None of these interfaces require the TP-Link cloud at runtime;
+cameras and Matter-era devices only need your Kasa account email and password, which they verify
+locally.
 
-Three protocol families are described here; the plugin speaks the first two:
+Three protocol families are covered here; this plugin implements the first two:
 
 | Family                                                               | Devices                              | Transport                     | Auth                       |
 | -------------------------------------------------------------------- | ------------------------------------ | ----------------------------- | -------------------------- |
-| [Smart home (IOT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON | none                       |
+| [Smart home (IoT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON | none                       |
 | [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443  | Kasa account, HTTP Basic   |
 | [Matter-era switches and plugs](#matter-era-switches-and-plugs-klap) | KS205, KS225, EP40M                  | HTTP on TCP 80, KLAP          | Kasa account, SHA-1 hashes |
 
-Cameras and smart home devices answer the same [UDP discovery](#discovery-udp-9999) probe.
-The Matter-era switches and plugs do not listen on 9999 at all, which is why they never appear
-in discovery; their interface is documented at the end of this file so a future driver has
-something to start from.
+Cameras and legacy smart home devices answer the same [UDP discovery](#discovery-udp-9999) probe.
+Matter-era switches and plugs do not listen on port 9999 at all, which is why they never appear in
+discovery; their local interface is documented at the end of this file as a starting point for a
+future driver.
 
-The devices this has been used with are listed under [Tested devices](#tested-devices).
+The devices verified with this plugin are listed under [Tested devices](#tested-devices).
 
 ## Contents
 
@@ -38,12 +38,12 @@ The devices this has been used with are listed under [Tested devices](#tested-de
 
 ## XOR autokey cipher
 
-Discovery, the smart home protocol and the camera control API all obfuscate their JSON with
-the same byte-wise XOR "autokey" scheme. It is not encryption in any meaningful sense, just a
-fixed transform.
+Discovery, the smart home protocol, and the camera control API all obfuscate their JSON payloads
+with the same byte-wise XOR autokey cipher. This is a fixed obfuscation transform rather than real
+encryption.
 
 - The key starts at `0xAB` (171).
-- Each output **ciphertext** byte becomes the key for the next byte, in both directions.
+- In both directions, each **ciphertext** byte becomes the key for the next byte.
 
 ```
 encrypt(plain):              decrypt(cipher):
@@ -54,7 +54,7 @@ encrypt(plain):              decrypt(cipher):
     key = c                      key = c
 ```
 
-Test vector: `{"system":{"get_sysinfo":{}}}` (29 bytes, UTF-8) encrypts to
+Test vector: `{"system":{"get_sysinfo":{}}}` (29 bytes, UTF-8) encodes to:
 
 ```
 d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08bf68bf6
@@ -62,30 +62,29 @@ d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08bf68bf6
 
 ## Discovery (UDP 9999)
 
-Send the encrypted `{"system":{"get_sysinfo":{}}}` (exactly the test vector above, no length
-prefix) as a UDP datagram to port 9999. Every Kasa device on the network replies from port
-9999 with one datagram: the encrypted JSON of its system info.
+Send the obfuscated `{"system":{"get_sysinfo":{}}}` payload (the exact 29-byte test vector above,
+with no length prefix) as a UDP datagram to port 9999. Every Kasa device on the network that still
+supports the legacy `system.get_sysinfo` command replies from port 9999 with a single datagram
+containing its obfuscated system info JSON.
 
-Only devices that still carry the legacy `system.get_sysinfo` command answer. In camera
-firmware the probe is served by `ulinkied`, which registers `ulinkied://0.0.0.0:9999/` (the
-UDP path) and `tcpd://0.0.0.0:9999/` (the TCP path) and logs "linkie UDP doesn't support your
-linkie conntent except [system -- get_sysinfo]" for anything else. The Matter-era switches and
-plugs have no 9999 listener and no `get_sysinfo` anywhere in the image, so they are invisible
-to this probe; see [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap).
+On cameras, port 9999 (both UDP and TCP) is handled by the `ulinkied` daemon, which accepts only
+`system.get_sysinfo` over UDP and rejects any other command. Matter-era switches and plugs have no
+port 9999 listener and no `get_sysinfo` command in their firmware at all, so they will not respond
+to this probe (see [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap)).
 
 Addressing:
 
-- Broadcast to `255.255.255.255` and to each interface's subnet broadcast address.
-- Some cameras (e.g. KC420WS) **ignore broadcast** but answers a unicast probe.
-  To find those, also send the probe to every host address in the local subnet. Pace the
-  unicast sends (the plugin waits 3 ms between them); a back-to-back burst of 254 datagrams
+- Broadcast to `255.255.255.255` and to each network interface's subnet broadcast address.
+- Some cameras (for example, the KC420WS) **ignore broadcast probes** but answer unicast probes.
+  To find them, also send the probe directly to every host address on the local subnet. Pace the
+  unicast sends (the plugin waits 3 ms between packets); a back-to-back burst of 254 datagrams
   gets dropped and cameras are missed.
-- Listen on the same socket for about 2.5 s. Replies arrive from the device's IP, which is
-  the address to use for everything else.
+- Listen on the same socket for about 2.5 s. Replies arrive from each device's IP address, which
+  you then use for all subsequent requests.
 
 ### Reply
 
-Smart home devices answer in the usual envelope:
+Smart home devices answer in the standard envelope:
 
 ```json
 {
@@ -106,10 +105,10 @@ Smart home devices answer in the usual envelope:
 }
 ```
 
-Cameras answer with a differently shaped object. Their identifying fields sit at a different
-depth and use different names (`mic_mac` and `mic_type` instead of `mac` and `type`). A robust
-parser walks the JSON tree a few levels deep and takes the object that has the most of
-`model`, `alias`, `deviceId`/`dev_id`, `mac`/`mic_mac` and `type`/`mic_type`.
+Cameras return a differently structured JSON object: their identifying fields sit at a different
+nesting depth and use `mic_mac` and `mic_type` instead of `mac` and `type`. A robust parser should
+walk the JSON tree a few levels deep and pick the object containing the most identifying fields
+(`model`, `alias`, `deviceId`/`dev_id`, `mac`/`mic_mac`, and `type`/`mic_type`).
 
 Fields used:
 
@@ -117,18 +116,18 @@ Fields used:
 | --------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `deviceId` (or `dev_id`)                            | Stable 40-hex-character device ID. Use it as the device's identity and serial number. |
 | `alias`                                             | Name set in the Kasa app.                                                             |
-| `model`                                             | Model string, e.g. `KC410S(US)`.                                                      |
+| `model`                                             | Model string, e.g., `KC410S(US)`.                                                     |
 | `mac` / `mic_mac`                                   | MAC address. Formatting varies (`54:AF:…` or `503DD1D278D4`).                         |
-| `type` / `mic_type`                                 | Device family, see below.                                                             |
+| `type` / `mic_type`                                 | Device family (see below).                                                            |
 | `sw_ver`                                            | Software version.                                                                     |
-| `hw_ver`                                            | Hardware revision, e.g. `1.0`.                                                        |
-| `dev_name`                                          | Product description; tells switches and dimmers apart from plugs.                     |
-| `feature`                                           | Capability string; contains `ENE` for energy monitoring, `DIM` on some dimmers.       |
+| `hw_ver`                                            | Hardware revision, e.g., `1.0`.                                                       |
+| `dev_name`                                          | Product description; distinguishes switches and dimmers from plugs.                   |
+| `feature`                                           | Capability string; contains `ENE` for energy monitoring and `DIM` on some dimmers.    |
 | `brightness`                                        | Present on dimmers.                                                                   |
-| `is_color`, `is_variable_color_temp`, `is_dimmable` | Bulb capabilities, `1` = supported.                                                   |
-| `children`                                          | Present (non-empty) on multi-outlet strips.                                           |
-| `relay_state`                                       | Plugs and switches: `1` on, `0` off.                                                  |
-| `light_state`                                       | Bulbs: current light state, see [bulbs](#bulbs).                                      |
+| `is_color`, `is_variable_color_temp`, `is_dimmable` | Bulb capabilities (`1` = supported).                                                  |
+| `children`                                          | Present (non-empty) on multi-outlet power strips.                                     |
+| `relay_state`                                       | Plugs and switches: `1` = on, `0` = off.                                              |
+| `light_state`                                       | Bulbs: current light state (see [Bulbs](#bulbs)).                                     |
 
 ### Classifying a device
 
@@ -140,28 +139,28 @@ Fields used:
 | `IOT.SMARTPLUGSWITCH`, `dev_name` matches `switch` or `dimmer` (case-insensitive) | wall switch                                                     |
 | `IOT.SMARTPLUGSWITCH`, otherwise                                                  | plug                                                            |
 
-A plug or switch is a **dimmer** when any of these holds: `brightness` is a number, `feature`
-contains `DIM`, or `dev_name` contains `dimmer`. The last check is needed for the KS230
-3-way dimmer, which reports neither of the first two while idle.
+Treat a plug or switch as a **dimmer** if any of the following is true: `brightness` is a number,
+`feature` contains `DIM`, or `dev_name` contains `dimmer`. The `dev_name` check is required for
+the KS230 3-way dimmer, which omits both `brightness` and `DIM` while idle.
 
 ## Smart home devices (plugs, switches, dimmers, bulbs)
 
 ### Transport
 
-- TCP connection to port 9999 of the device. No TLS, no authentication.
-- Request: a 4-byte **big-endian** length of the JSON, followed by the encrypted JSON. The
-  length counts the plaintext bytes, which equals the ciphertext length.
-- Response: the same framing. Read 4 bytes, then exactly that many bytes, then decrypt. Large
-  replies (bulb state) arrive split over several TCP segments; keep reading until the full
-  length is in.
-- One request per connection works; the plugin opens a new connection per command and
-  closes it after the reply. It uses a 5 s timeout.
-- Don't send concurrent requests to one device: parallel connections occasionally race and
-  lose a reply.
+- Open a TCP connection to port 9999 on the device. There is no TLS and no authentication.
+- **Request framing:** a 4-byte **big-endian** payload length, followed by the XOR-obfuscated JSON.
+  Because the cipher is byte-for-byte, the plaintext and ciphertext lengths are identical.
+- **Response framing:** the same format. Read the 4-byte length prefix, read exactly that many
+  bytes, then decrypt. Large replies (such as bulb state) often arrive across multiple TCP
+  segments, so keep reading until all bytes have arrived.
+- Opening a fresh connection per command (with a 5 s timeout) and closing it after receiving the
+  reply works reliably.
+- **Do not send concurrent requests to the same device:** parallel connections occasionally race
+  and drop a reply.
 - Some newer firmware (seen on KP115 1.1.1) closes TCP and UDP 9999 until **Third-party
-  Compatibility** is turned on in the Kasa app (Me → Settings). The Matter-era KS205/KS225/EP40M
-  are not a matter of the toggle: those images contain no 9999 listener at all, see
-  [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap).
+  Compatibility** is enabled in the Kasa app (**Me → Settings**). Enabling that toggle does not
+  help with Matter-era devices (KS205, KS225, EP40M): their firmware has no port 9999 listener at
+  all (see [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap)).
 
 Framed test vector for `{"system":{"get_sysinfo":{}}}`:
 
@@ -171,9 +170,9 @@ Framed test vector for `{"system":{"get_sysinfo":{}}}`:
 
 ### Envelope
 
-Requests are `{"<module>":{"<method>":{<arguments>}}}`. Several modules or methods can go in
-one request. The reply mirrors the request's structure, with each method's result in place
-of its arguments. Every result carries `err_code`, `0` meaning success.
+Requests follow the shape `{"<module>":{"<method>":{<arguments>}}}`. Multiple modules or methods
+can be combined in a single request. The response mirrors the request structure, replacing each
+method's arguments with its result object. Every result includes an `err_code` (`0` = success).
 
 ```json
 request:  {"system":{"set_relay_state":{"state":1}}}
@@ -194,13 +193,13 @@ response: {"system":{"set_relay_state":{"err_code":0}}}
 | Device clock                                     | `{"time":{"get_time":{}}}`                                                   | `{"year","month","mday","hour","min","sec","err_code"}`, local time |
 | Bulb state change                                | `{"smartlife.iot.smartbulb.lightingservice":{"transition_light_state":{…}}}` | new light state                                                     |
 
-For plugs, switches and dimmers, poll `get_sysinfo` for state: `relay_state` (`1` on) and,
-on dimmers, `brightness`. Nothing is pushed; the plugin polls every 30 s to pick up changes
-made in the Kasa app or with the physical button.
+For plugs, switches, and dimmers, poll `get_sysinfo` to read `relay_state` (`1` = on) and, on
+dimmers, `brightness`. Devices do not push state changes; the plugin polls every 30 s to pick up
+changes made in the Kasa app or via the physical button.
 
 ### Energy monitoring
 
-`emeter.get_realtime` returns one of two schemas depending on the device:
+`emeter.get_realtime` returns one of two unit schemas depending on the device:
 
 | Milli-units       | Base units    |
 | ----------------- | ------------- |
@@ -209,10 +208,11 @@ made in the Kasa app or with the physical button.
 | `power_mw` (mW)   | `power` (W)   |
 | `total_wh` (Wh)   | `total` (kWh) |
 
-Check which keys are present rather than relying on the model. A non-zero `err_code` means no
-reading.
+Inspect which keys are present rather than guessing the schema from the model name. A non-zero
+`err_code` indicates no reading is available.
 
-The plug also keeps its own usage history, which is what the Kasa app's charts show:
+Energy-monitoring plugs also store their own usage history (the same data shown in the Kasa app's
+charts):
 
 ```json
 {"emeter":{"get_daystat":{"day_list":[
@@ -224,19 +224,20 @@ The plug also keeps its own usage history, which is what the Kasa app's charts s
   {"year":2026,"month":11,"energy_wh":118}],"err_code":0}}}
 ```
 
-- Both `year` and `month` are required for `get_daystat`; without them it answers `err_code`
-  `-3` "invalid argument".
-- Days and months without usage are left out of the lists; treat a missing entry as 0.
-- Devices that use the base-unit schema report `energy` in kWh instead of `energy_wh`.
-- Dates are the plug's local dates. Take "today" from `time.get_time` rather than from the
-  client's clock, which may be in another time zone.
-- Several methods of one module can go in one request, e.g.
-  `{"emeter":{"get_daystat":{…},"get_monthstat":{…}}}`, and the reply carries both. A
-  method can only appear once per request, so two months of daily totals take two requests.
+- Both `year` and `month` are required for `get_daystat`; omitting either returns `err_code: -3`
+  ("invalid argument").
+- Days and months with zero usage are omitted from the lists; treat missing entries as `0`.
+- Devices using the base-unit schema report `energy` (in kWh) instead of `energy_wh`.
+- Dates follow the plug's local clock. Determine "today" from `time.get_time` rather than the
+  client's clock, which may be in a different time zone.
+- Multiple methods under the same module can be batched in one request, such as
+  `{"emeter":{"get_daystat":{…},"get_monthstat":{…}}}`, and the reply includes both results.
+  Because each method name can appear only once per JSON object, fetching two different months of
+  daily totals requires two requests.
 
 ### Bulbs
 
-All bulb changes go through one method, with only the fields to change:
+All bulb changes go through a single method; include only the fields you want to change:
 
 ```json
 {
@@ -253,28 +254,28 @@ All bulb changes go through one method, with only the fields to change:
 }
 ```
 
-| Field               | Meaning                                                                                                                                                                                 |
-| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ignore_default`    | `1`: merge with the current state instead of resetting the other fields. Always send it.                                                                                                |
-| `on_off`            | `1` on, `0` off.                                                                                                                                                                        |
-| `brightness`        | 0–100.                                                                                                                                                                                  |
-| `hue`, `saturation` | 0–360, 0–100. Color bulbs only (`is_color` = 1).                                                                                                                                        |
-| `color_temp`        | Kelvin, color-temperature bulbs only (`is_variable_color_temp` = 1). Send `0` together with `hue`/`saturation` to switch the bulb to color mode; some bulbs ignore the color otherwise. |
+| Field               | Meaning                                                                                                                                                                                |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ignore_default`    | `1` merges your changes with the current state instead of resetting unspecified fields. Always send `1`.                                                                               |
+| `on_off`            | `1` = on, `0` = off.                                                                                                                                                                   |
+| `brightness`        | `0`–`100`.                                                                                                                                                                             |
+| `hue`, `saturation` | `0`–`360`, `0`–`100`. Color bulbs only (`is_color` = 1).                                                                                                                               |
+| `color_temp`        | Kelvin; color-temperature bulbs only (`is_variable_color_temp` = 1). Send `0` alongside `hue`/`saturation` to switch to color mode; otherwise some bulbs ignore the color coordinates. |
 
-State comes from `light_state` in `get_sysinfo`. While the bulb is **off**, `light_state` has
-only `on_off: 0` and the remembered values are nested under `light_state.dft_on_state`:
+Read current state from `light_state` in `get_sysinfo`. When the bulb is **off**, `light_state`
+contains only `on_off: 0`, and the saved settings are nested under `light_state.dft_on_state`:
 
 ```json
 on:  {"on_off":1,"brightness":80,"hue":0,"saturation":0,"color_temp":2700,…}
 off: {"on_off":0,"dft_on_state":{"brightness":80,"hue":0,"saturation":0,"color_temp":2700,…}}
 ```
 
-The color temperature range is per model and not reported by this command; the plugin
-assumes 2700–6500 K.
+The supported color temperature range varies by model and is not reported by `get_sysinfo`; the
+plugin assumes 2700–6500 K.
 
 ## Cameras
 
-A camera serves three HTTPS endpoints, each on its own port:
+A camera exposes its local HTTPS endpoints across three ports:
 
 | Port  | Path                             | Purpose                                             | Password encoding |
 | ----- | -------------------------------- | --------------------------------------------------- | ----------------- |
@@ -284,28 +285,30 @@ A camera serves three HTTPS endpoints, each on its own port:
 | 18443 | `/https/speaker/audio/g711block` | talk to the camera's speaker                        | MD5               |
 | 10443 | `/data/LINKIE2.json`             | control API (LED, spotlight, siren, PTZ, motion, …) | MD5               |
 
-The firmware backs this up: `ulinkied` registers the control API on `httpds://0.0.0.0:10443/`
-and serves `/data/LINKIE.json` (the older envelope) alongside `/data/LINKIE2.json`, while the
-media service answers the stream internally on `127.0.0.1:8088` (`/vod/data/mixstream`,
-`/vod/data/picturestream`) and the speaker on `127.0.0.1:8081`; the `/https/...` paths are the
-front-end in front of them. 10443 is a literal in `ulinkied`, whereas 19443 and 18443 do not
-appear as literals anywhere in the firmware - `ulinkied` reads them from configuration
-(`local_server_port`, `pri_port`, `pub_port`), so a camera is not guaranteed to use exactly
-these ports. `ulinkied` also registers a `/data/NOAUTH.json` handler for calls it logs as
-"don't need to be authorized".
+Notes from firmware analysis:
 
-Common to all of them:
+- **Control port (`10443`):** Hardcoded in the `ulinkied` daemon, which listens on
+  `httpds://0.0.0.0:10443/` and also serves `/data/LINKIE.json` (an older envelope format) and
+  `/data/NOAUTH.json` (for unauthenticated calls).
+- **Stream and speaker ports (`19443`, `18443`):** Not hardcoded in the firmware—`ulinkied` reads
+  them from device configuration (`local_server_port`, `pri_port`, `pub_port`), so other models or
+  firmware builds are not guaranteed to use these exact port numbers.
+- **Internal architecture:** The `/https/...` routes act as an HTTPS front end in front of
+  internal loopback services: the media service on `127.0.0.1:8088` (`/vod/data/mixstream`,
+  `/vod/data/picturestream`) and the speaker service on `127.0.0.1:8081`.
 
-- TLS with a **self-signed certificate**. There is nothing to validate it against, so
-  certificate verification has to be turned off.
-- Authentication is HTTP Basic. Send it on the **first** request: don't rely on a `401`
-  challenge, since LINKIE2 silently drops a request without valid credentials.
+Common to all camera endpoints:
+
+- **Self-signed TLS certificate:** There is no CA to validate against, so clients must disable
+  certificate verification.
+- **Preemptive HTTP Basic auth:** Send the `Authorization` header on the **first** request. Do not
+  wait for a `401` challenge—LINKIE2 silently drops requests without valid credentials.
 
 ### Camera authentication
 
-The username is the Kasa account email. The password part of the Basic credentials is an
-**encoded form** of the account password, and the encoding differs per endpoint. Each
-endpoint rejects the other's encoding.
+The Basic auth username is your Kasa account email. The password field is an **encoded form** of
+your Kasa account password, and the required encoding depends on the endpoint. Each endpoint
+rejects the other encoding.
 
 | Endpoints                            | Password field                |
 | ------------------------------------ | ----------------------------- |
@@ -324,15 +327,16 @@ stream:  Basic dXNlckBleGFtcGxlLmNvbTpjMlZqY21WMA==
 control: Basic dXNlckBleGFtcGxlLmNvbTo1ZWJlMjI5NGVjZDBlMGYwOGVhYjc2OTBkMmE2ZWU2OQ==
 ```
 
-The firmware explains why the two encodings are not interchangeable: `libtpsocket.so` stores one
-credential string per service, and `tphttp_authentication_check` (for Basic) is a plain
-`strcmp` of the decoded `user:password` against it. A service registered with the MD5 of the
-password therefore only ever matches the MD5 form. The same library also implements HTTP Digest
-(`Digest realm="smarthome@tp-link.com", qop=..., nonce=..., opaque=...`, MD5-based), but the
-endpoints the plugin uses never challenge with it, and Digest would need the nonce from a 401.
+Why the encodings are not interchangeable: the camera's HTTP library (`libtpsocket.so`) stores one
+pre-encoded credential string per service, and its Basic auth check (`tphttp_authentication_check`)
+performs a literal `strcmp` against the decoded `user:password` string. As a result, a service
+registered with the MD5 hash will only ever match the MD5 form, and one registered with base64 will
+only match base64. The same library also implements MD5-based HTTP Digest authentication
+(`Digest realm="smarthome@tp-link.com", qop=..., nonce=..., opaque=...`), but none of the endpoints
+used here challenge with Digest (which would require obtaining a nonce from a `401` response).
 
-The audio-only endpoint answers a request without credentials with `401 Unauthorized` and
-`WWW-Authenticate: Basic realm="smarthome@tp-link.com"`.
+Unlike LINKIE2, the audio-only endpoint responds to unauthenticated requests with `401 Unauthorized`
+and `WWW-Authenticate: Basic realm="smarthome@tp-link.com"`.
 
 ### Live stream: `GET /https/stream/mixed`
 
@@ -344,9 +348,8 @@ Accept: */*
 Connection: keep-alive
 ```
 
-The response never ends; the body is the live stream as
-`multipart/x-mixed-replace;boundary=<boundary>`. Take the boundary from the `Content-Type`
-response header. Each part is:
+The response runs indefinitely as `multipart/x-mixed-replace;boundary=<boundary>`. Read the
+boundary value from the response's `Content-Type` header. Each part has the form:
 
 ```
 --<boundary>\r\n
@@ -363,33 +366,32 @@ Content-Length: 12345\r\n
 
 Parsing notes:
 
-- Use `Content-Length` to read the payload; don't search for the next boundary.
-- Tolerate blank lines before a boundary line and LF-only line endings; header names may
-  vary in case.
-- Parts carry no timestamps. Timestamp each part when it arrives: video and audio are
-  interleaved in real time. For audio, advance the timestamp by the sample count (1 byte =
-  1 sample at 8 kHz) rather than by arrival time, to avoid audible jitter.
-- To build an SDP or decoder config up front, scan the first video parts for SPS and PPS.
-  Caching them per camera lets a later connection start without that wait; the in-band
-  copies before each key frame take over anyway.
-- Typical video (KC410S, KD110, KC420WS): 1920x1080, H.264 Main profile, 15 fps. The SPS has no bitstream restriction block, so decoders may not assume
-  "no frame reordering" (some ffmpeg muxers warn about unset timestamps as a result).
+- Read each payload using its `Content-Length` header rather than scanning for the next boundary.
+- Tolerate blank lines before a boundary, LF-only line endings, and mixed-case header names.
+- Parts carry no timestamps. Timestamp each part on arrival—video and audio are interleaved in real
+  time. For audio, advance the timestamp by the sample count (1 byte = 1 sample at 8 kHz) rather
+  than wall-clock arrival time to avoid audible jitter.
+- To build an SDP or decoder configuration up front, scan the initial video parts for SPS and PPS.
+  Caching them per camera lets subsequent connections start without waiting for the first key
+  frame; the in-band SPS/PPS sent before each key frame will supersede cached values anyway.
+- Typical video (KC410S, KD110, KC420WS): 1920x1080, H.264 Main profile, 15 fps. The SPS omits a
+  bitstream restriction block, so decoders cannot assume "no frame reordering" (some ffmpeg muxers
+  warn about unset timestamps as a result).
 
 Limits and failure modes:
 
-- **One live stream per camera.** A second connection to `/https/stream/mixed` while one is
-  open completes the TCP connect and then **stalls in the TLS handshake** until it times out.
-  It is not refused, so it looks like a hang. Fan one connection out to all consumers. The
-  limit applies to this path only: snapshots and the audio-only stream work alongside it.
-- **Camera turned off** (Privacy Mode, "camera off" in the Kasa app): the port stays open and
-  the request is answered with **HTTP 503**. The next request after the camera is turned back
-  on succeeds.
-- **Dead stream server:** some cameras occasionally stop serving 19443 (connection refused)
-  while 10443 still answers. Only a reboot fixes it; see
-  [`system.set_reboot`](#linkie2-methods).
-- The stream can go quiet for a few seconds on weak Wi-Fi and then resume. Don't use a short
-  read timeout once the response headers are in; use TCP keepalive to detect a dead
-  connection instead.
+- **One live stream per camera.** Opening a second connection to `/https/stream/mixed` while one is
+  active succeeds at the TCP level and then **stalls in the TLS handshake** until timeout. Because
+  the connection is not refused, it looks like a hang rather than an error. Fan out a single
+  connection to all consumers. This limit applies only to `/https/stream/mixed`: snapshots and the
+  audio-only stream work concurrently alongside an active live stream.
+- **Camera turned off** (Privacy Mode / "camera off" in the Kasa app): port 19443 stays open, and
+  requests return **HTTP 503**. Requests succeed again once the camera is turned back on.
+- **Dead stream server:** Some cameras occasionally stop serving port 19443 (`ECONNREFUSED`) while
+  port 10443 still responds. Only a reboot fixes this; see [`system.set_reboot`](#linkie2-methods).
+- On weak Wi-Fi, the stream can pause for a few seconds and then resume. Avoid short read timeouts
+  once the response headers have been received; rely on TCP keepalive to detect a dead connection
+  instead.
 
 ### Snapshot: `GET /https/stream/snapshot.jpg`
 
@@ -399,20 +401,20 @@ Authorization: Basic <stream credentials>
 Accept: image/*
 ```
 
-- Returns a single JPEG of about 60–110 KB. The `Content-Type` header says `image/jpg`; check
-  for the JPEG start marker `FF D8` rather than trusting the header.
-- Always 640x360. The camera reads no query parameters (size, quality, channel); for full
-  resolution, take a frame from the live stream.
+- Returns a single JPEG image of roughly 60–110 KB. The `Content-Type` header is `image/jpg`;
+  verify the JPEG start-of-image marker (`FF D8`) rather than trusting the header alone.
+- Resolution is always 640x360. The camera ignores query parameters (such as size, quality, or
+  channel); for full resolution, grab a frame from the live stream instead.
 - Works while the live stream is open.
-- **HTTP 503** while the camera is turned off.
-- A normal answer takes about 0.5 s. Cameras on a weak link sometimes take several seconds or
-  fail; callers that need an answer quickly should keep the last good image.
-- The server keeps the connection alive. If the camera closed an idle kept-alive connection,
-  the next request on it fails with a reset; retry once on a new connection.
+- Returns **HTTP 503** while the camera is turned off.
+- A normal response takes about 0.5 s. On weak Wi-Fi, requests may take several seconds or fail;
+  callers that need low latency should cache the last good image as a fallback.
+- The server supports HTTP keep-alive. If the camera closes an idle kept-alive connection, the next
+  request on that socket will fail with a connection reset; retry once on a new connection.
 
 ### Audio-only stream: `GET /https/stream/audio/wavpcm`
 
-Not used by the plugin.
+Not used by this plugin.
 
 ```
 GET /https/stream/audio/wavpcm HTTP/1.1
@@ -429,17 +431,16 @@ Content-Length: 115200000
 Connection: close
 ```
 
-- The body is a WAV file streamed live: a standard 44-byte RIFF/WAVE header declaring
-  16-bit signed little-endian PCM, mono, 8000 Hz (16000 bytes per second), followed by live
-  microphone samples.
-- The declared length, 115,200,000 bytes, is 2 hours of audio; expect the camera to end the
-  response then and reconnect.
-- Works alongside an open live stream without disturbing it.
-- `401 Unauthorized` with a Basic challenge without valid credentials.
+- Streams a live WAV file: a standard 44-byte RIFF/WAVE header declaring 16-bit signed
+  little-endian PCM, mono, 8000 Hz (16,000 bytes/s), followed by live microphone samples.
+- The declared `Content-Length` of 115,200,000 bytes corresponds to 2 hours of audio; expect the
+  camera to end the response after 2 hours and reconnect.
+- Works alongside an open live stream without disrupting it.
+- Returns `401 Unauthorized` with a Basic auth challenge if credentials are missing or invalid.
 
 ### Talk: `POST /https/speaker/audio/g711block`
 
-Plays audio on the camera's speaker. One long-lived request per talk session:
+Plays audio through the camera's speaker using one long-lived HTTP request per talk session:
 
 ```
 POST /https/speaker/audio/g711block?playerId=<player id> HTTP/1.1
@@ -452,9 +453,11 @@ Connection: keep-alive
 Accept: */*
 ```
 
-- `<player id>` is `tty.` followed by 32 random alphanumeric characters. It is generated by
-  the client, not negotiated; use a new one per session and send it in both places.
-- The body is chunked and stays open for the whole session. Each audio part is:
+- `<player id>` is `tty.` followed by 32 random alphanumeric characters. Generate a fresh ID per
+  session (it is not negotiated with the camera) and pass it in both the `playerId` query parameter
+  and the `X-APP-ID` header.
+- The request body uses chunked transfer encoding and stays open for the entire session. Each audio
+  part looks like:
 
     ```
     --audio-boundary--\r\n
@@ -464,11 +467,11 @@ Accept: */*
     <160 bytes of G.711 µ-law>\r\n
     ```
 
-- Audio is G.711 µ-law, 8 kHz, mono, in **20 ms blocks of 160 bytes**, sent in real time.
-  This matches the Kasa app; don't aggregate larger blocks. Send each part (header, payload
-  and trailing CRLF) as one write, so it arrives as one chunk.
-- Send an empty heartbeat part when the session starts and every 3 s, so the camera keeps the
-  connection during silence:
+- Send G.711 µ-law, 8 kHz, mono audio in **20 ms blocks of 160 bytes** in real time. This matches
+  the Kasa app; do not aggregate into larger blocks. Write each part (headers, payload, and
+  trailing CRLF) in a single write so it is transmitted as one HTTP chunk.
+- Send an empty heartbeat part when the session starts and every 3 s thereafter so the camera keeps
+  the connection alive during silence:
 
     ```
     --audio-boundary--\r\n
@@ -478,15 +481,15 @@ Accept: */*
     \r\n
     ```
 
-- End the session by ending the request body. The camera may also end it on its own (it
-  sends a response and closes); stop sending when that happens.
-- Disable Nagle's algorithm on the socket; small parts otherwise get delayed and the audio
-  turns choppy.
+- End the session by closing the request body. The camera may also end the session on its own (it
+  sends a response and closes the connection); stop sending if that happens.
+- Disable Nagle's algorithm (`TCP_NODELAY`) on the socket; otherwise small parts are buffered and
+  playback becomes choppy.
 
 ### LINKIE2 control API: `POST /data/LINKIE2.json`
 
-Everything that isn't audio or video: status LED, spotlight, siren, camera on/off, pan/tilt,
-motion state, reboot.
+Handles everything outside of audio and video streams: status LED, spotlight, siren, camera on/off,
+pan/tilt, motion state, and reboot.
 
 #### Request
 
@@ -503,20 +506,20 @@ Connection: keep-alive
 content=<url-encoded base64( xor_encrypt( json ) )>
 ```
 
-- The `User-Agent` must look like the Kasa app (start with `Kasa/`). Requests that don't are
-  **silently dropped**: no response at all.
+- The `User-Agent` header must start with `Kasa/`. Requests with any other `User-Agent` are
+  **silently dropped** with no response.
 - Send `Authorization` on the first request; there is no `401` challenge.
-- `Accept-Encoding: identity` keeps the camera from compressing the reply, which would
-  break the decoding below.
+- `Accept-Encoding: identity` prevents the camera from compressing the reply, which would break the
+  decoding step below.
 - The JSON uses the same module/method envelope as the smart home protocol, with modules under
-  `smartlife.cam.ipcamera.`. The Kasa app adds a `context` object with a random UUID; the
-  camera ignores it, but the plugin sends it too:
+  `smartlife.cam.ipcamera.`. The Kasa app includes a `context` object with a random UUID; the
+  camera appears to ignore it, though the plugin sends it as well:
 
     ```json
     { "smartlife.cam.ipcamera.led": { "get_status": {} }, "context": { "source": "<uuid>" } }
     ```
 
-Test vector, without `context`: `{"smartlife.cam.ipcamera.led":{"get_status":{}}}` becomes
+Test vector (without `context`): `{"smartlife.cam.ipcamera.led":{"get_status":{}}}` encodes to:
 
 ```
 content=0PKB7I3%2Fi%2BeO6I2jwKHM4ov7mPmU8YPizKDFoYO5wuCH4pbJus6v267d%2F8W%2Bw77D
@@ -524,34 +527,35 @@ content=0PKB7I3%2Fi%2BeO6I2jwKHM4ov7mPmU8YPizKDFoYO5wuCH4pbJus6v267d%2F8W%2Bw77D
 
 #### Response
 
-The body is `base64( xor_encrypt( json ) )`: trim whitespace, base64-decode, XOR-decrypt,
-parse. The reply mirrors the request, and each method's result has an `err_code`:
+The response body is `base64( xor_encrypt( json ) )`: trim whitespace, base64-decode, XOR-decrypt,
+and parse as JSON. The response mirrors the request structure, with an `err_code` inside each
+method's result:
 
 ```json
 { "smartlife.cam.ipcamera.led": { "get_status": { "value": "on", "err_code": 0 } } }
 ```
 
-An HTTP status of 400 or higher is a transport-level failure.
+An HTTP status of 400 or higher indicates a transport-level failure.
 
 #### Connection handling
 
-- Keep one connection per camera alive and reuse it. A call on a fresh TLS connection takes
-  about 500 ms, and on a kept-alive one about 30 ms.
-- **Serialize calls to one camera.** Parallel requests to the same camera occasionally lose a
-  reply. The Kasa app also issues them one at a time.
-- A request on a kept-alive connection the camera closed while idle fails with a reset;
+- Keep a single TLS connection alive per camera and reuse it. A request on a fresh TLS connection
+  takes ~500 ms, compared to ~30 ms on a reused connection.
+- **Serialize calls per camera.** Concurrent requests to the same camera occasionally drop a reply.
+  The Kasa app also sends them one at a time.
+- If a request fails with a connection reset because the camera closed an idle kept-alive socket,
   retry it once on a new connection.
 - Typical timeout: 5 s.
-- Several modules can go in one request, and the reply carries a result for each, e.g.
+- Multiple modules can be batched in a single request, e.g.:
   `{"smartlife.cam.ipcamera.led":{"get_status":{}},"smartlife.cam.ipcamera.switch":{"get_is_enable":{}}}`.
-  A module the camera lacks answers `-10008` without failing the others. Only one method per
-  module is answered: with two methods of the same module in one request, only the last one
-  gets a reply.
+  An unsupported module returns `-10008` without affecting the other modules in the request. However,
+  only one method per module is answered—if you include two methods under the same module, only the
+  last one receives a reply.
 
 #### Camera system info
 
-`{"system":{"get_sysinfo":{}}}` (top-level `system`, not under `smartlife.cam.ipcamera.`)
-returns the camera's identity and a few states in one reply, nested under `system`:
+`{"system":{"get_sysinfo":{}}}` (top-level `system`, not under `smartlife.cam.ipcamera.`) returns
+the camera's identity and several status fields in one reply, nested under `system`:
 
 ```json
 {"system":{"get_sysinfo":{"system":{
@@ -566,58 +570,59 @@ returns the camera's identity and a few states in one reply, nested under `syste
 
 #### LINKIE2 methods
 
-All module names below are relative to `smartlife.cam.ipcamera.`, so `led` means
-`smartlife.cam.ipcamera.led`.
+All module names below are relative to `smartlife.cam.ipcamera.` (for example, `led` means
+`smartlife.cam.ipcamera.led`).
 
-On/off features share one shape: reading returns `{"value":"on"|"off","err_code":0}`, and
-setting takes `{"value":"on"|"off"}` and returns `{"err_code":0}`. A camera that lacks the
-feature answers with an error code or leaves the module out of the reply, so a successful read
-doubles as feature detection.
+On/off features share the same pattern: reading returns `{"value":"on"|"off","err_code":0}`, and
+writing takes `{"value":"on"|"off"}` and returns `{"err_code":0}`. A camera that lacks a feature
+returns an error code or omits the module from the response, so a successful read also serves as
+feature detection.
 
-| Feature       | Module     | Read                   | Write                  | Notes                                                                                                                                 |
-| ------------- | ---------- | ---------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Status LED    | `led`      | `get_status`           | `set_status`           |                                                                                                                                       |
-| Spotlight     | `dayNight` | `get_force_lamp_state` | `set_force_lamp_state` | Called "spotlight" in the app (KC420WS).                                                                                              |
-| Siren         | `siren`    | `get_state`            | `set_state`            | The camera stops the siren by itself after the duration set in the app (default 30 s), so a read shortly after may already say `off`. |
-| Camera on/off | `switch`   | `get_is_enable`        | `set_is_enable`        | `off` is "camera off" / privacy: video stops for every client, the stream answers HTTP 503 and other calls may return `-40919`.       |
+| Feature       | Module     | Read                   | Write                  | Notes                                                                                                                                    |
+| ------------- | ---------- | ---------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Status LED    | `led`      | `get_status`           | `set_status`           |                                                                                                                                          |
+| Spotlight     | `dayNight` | `get_force_lamp_state` | `set_force_lamp_state` | Called "spotlight" in the app (KC420WS).                                                                                                 |
+| Siren         | `siren`    | `get_state`            | `set_state`            | The camera turns the siren off automatically after its configured duration (default 30 s), so a read shortly afterward may report `off`. |
+| Camera on/off | `switch`   | `get_is_enable`        | `set_is_enable`        | `off` enables Privacy Mode: video stops for all clients, stream requests return HTTP 503, and other API calls may return `-40919`.       |
 
 Other methods:
 
-| Purpose             | Module / method                  | Arguments                                                      | Result                                                                                                                                                                                                                                                                                                              |
-| ------------------- | -------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reboot              | `system` / `set_reboot`          | `{}`                                                           | `err_code`. The camera drops off the network after about 20 s and is back with all ports open after about 30 s. (`system.reboot` does not exist and returns `-10008`.)                                                                                                                                              |
-| Pan/tilt capability | `ptz` / `get_capability`         | `{}`                                                           | `{"err_code":0,"max_x":N,"max_y":N}`. Fixed-lens models return `-10008`; use it to detect pan/tilt support.                                                                                                                                                                                                         |
-| Saved viewpoints    | `ptz` / `get_all_preset`         | `{}`                                                           | `{"err_code":0,"preset_attr":[…]}`. The entry shape isn't documented; the plugin reads `index` and `name` when present and otherwise uses the 1-based position.                                                                                                                                                     |
-| Move one step       | `ptz` / `set_move`               | `{"direction":"left"\|"right"\|"top"\|"bottom","speed":1..10}` | `err_code`. Lowercase, and `top`/`bottom`, not `up`/`down`. `speed` is the step size, not a rate: each call moves one discrete step (1 ≈ 50 units, 10 ≈ 333 units on the tilt axis) and stops. `-41203` for a bad argument or an axis already at its end stop. There is no absolute position, home or zoom command. |
-| Go to viewpoint     | `ptz` / `set_run_to_preset`      | `{"index":n}` (1-based)                                        | `err_code`                                                                                                                                                                                                                                                                                                          |
-| Motion state        | `vod` / `get_detect_event_state` | `{"timestamp":<Unix seconds>}`                                 | `{"err_code":0,"is_moving":true\|false,…}`                                                                                                                                                                                                                                                                          |
+| Purpose             | Module / method                  | Arguments                                                      | Result                                                                                                                                                                                                                                                                                                                        |
+| ------------------- | -------------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reboot              | `system` / `set_reboot`          | `{}`                                                           | `err_code`. The camera drops off the network after ~20 s and returns with all ports open after ~30 s. (`system.reboot` does not exist and returns `-10008`.)                                                                                                                                                                  |
+| Pan/tilt capability | `ptz` / `get_capability`         | `{}`                                                           | `{"err_code":0,"max_x":N,"max_y":N}`. Fixed-lens models return `-10008`; use this to detect pan/tilt support.                                                                                                                                                                                                                 |
+| Saved viewpoints    | `ptz` / `get_all_preset`         | `{}`                                                           | `{"err_code":0,"preset_attr":[…]}`. The entry schema is undocumented; the plugin reads `index` and `name` when present and falls back to the 1-based array position.                                                                                                                                                          |
+| Move one step       | `ptz` / `set_move`               | `{"direction":"left"\|"right"\|"top"\|"bottom","speed":1..10}` | `err_code`. Directions are lowercase, using `top`/`bottom` (not `up`/`down`). `speed` controls step size, not velocity: each call moves one discrete step (1 ≈ 50 units, 10 ≈ 333 units on the tilt axis) and stops. Returns `-41203` for bad arguments or when already at an end stop. No home or zoom command is known (see below for untested absolute positioning methods). |
+| Go to viewpoint     | `ptz` / `set_run_to_preset`      | `{"index":n}` (1-based)                                        | `err_code`                                                                                                                                                                                                                                                                                                                    |
+| Motion state        | `vod` / `get_detect_event_state` | `{"timestamp":<Unix seconds>}`                                 | `{"err_code":0,"is_moving":true\|false,…}`                                                                                                                                                                                                                                                                                    |
 
 Motion details:
 
-- `is_moving` is `true` while an alarm fired within the last ~2 s: motion, person detection,
-  baby cry, or a doorbell press. Sound alarms are not included.
-- There is no push or long-poll interface; poll it. The plugin polls once a second and holds
-  "motion" for 10 s after the last `true`, since `is_moving` flickers while a person stands
-  still.
-- `timestamp` is required and must be a number of Unix seconds (after 2019-05-01). A missing
-  or wrongly typed one is reported as `-40700` "The parameter [start_time] is required.",
-  which is misleading. The value only affects SD-card recording flags in the reply
+- `is_moving` is `true` if a supported alarm fired within the last ~2 s: motion, person detection,
+  baby cry, or a doorbell press. Sound alarms do not trigger it.
+- There is no push or long-poll API; clients must poll. The plugin polls once per second and holds
+  the motion state for 10 s after the last `true`, because `is_moving` flickers while someone
+  stands still.
+- `timestamp` is required and must be a Unix timestamp in seconds (after 2019-05-01). If it is
+  missing or has the wrong type, the camera returns a misleading `-40700` ("The parameter
+  [start_time] is required."). The timestamp only affects the SD-card recording flags in the reply
   (`is_video_ready`, `is_event_finish`).
-- Occasionally the reply has no `err_code` at all, or `-40709` "Other error.", and the next
-  poll succeeds. Treat both as a transient failure.
-- Doorbell presses (KD110) are reported only through `is_moving`; there is no separate ring event.
+- Occasionally the reply omits `err_code` or returns `-40709` ("Other error."), and the next poll
+  succeeds. Treat both as transient errors.
+- Doorbell presses (KD110) are surfaced only through `is_moving`; there is no separate ring event.
 
-#### Modules the firmware registers
+#### Additional modules registered in firmware
 
-The dispatch table inside `ulinkied` lists every module and method a build accepts, which is a
-useful checklist for feature detection. Modules and methods the plugin does not use:
+The dispatch table inside `ulinkied` lists every module and method a firmware build accepts, which
+provides a useful reference for feature detection or extending a driver. Modules and methods not
+used by this plugin:
 
-| Module                       | Registered methods (beyond the ones above)                                                                                                                  |
+| Module                       | Additional registered methods                                                                                                                               |
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `motionDetect`               | `get_is_enable`/`set_is_enable`, `get_sensitivity`/`set_sensitivity`, `get_sensitivity_level`, `get_min_trigger_time`, `get_detect_area`/`set_detect_area`  |
-| `intelligence`               | `get_intelligence_list`, `get_pd_enable`/`set_pd_enable`, `get_bcd_enable`, `get_psd_enable` and their sensitivity and area setters (person, baby cry, pet) |
-| `dayNight`                   | KC420WS also has `get_night_vision_mode`/`set_night_vision_mode`, `get_force_lamp_time`/`set_force_lamp_time`, `get_lamp_status`                            |
-| `siren`                      | only on KC420WS; besides `set_state`/`get_state` there is `set_state_with_duration`, `set_config`/`get_config`                                              |
+| `intelligence`               | `get_intelligence_list`, `get_pd_enable`/`set_pd_enable`, `get_bcd_enable`, `get_psd_enable`, plus sensitivity and area setters (person, baby cry, pet)     |
+| `dayNight`                   | `get_night_vision_mode`/`set_night_vision_mode`, `get_force_lamp_time`/`set_force_lamp_time`, `get_lamp_status` (seen on KC420WS)                           |
+| `siren`                      | `set_state_with_duration`, `set_config`/`get_config` (KC420WS only)                                                                                         |
 | `videoControl`               | `get_resolution`/`set_resolution`, `get_rotation_degree`/`set_rotation_degree`, `get_LDC_attr`/`set_LDC_attr`, `get_power_frequency`                        |
 | `vod`                        | `get_record_zone_range`/`_brief`/`_list`, `get_detect_zone_*`, `set_start_playback`/`set_pause_playback`/`set_download_playback`, `get_playback_info`       |
 | `sdCard`                     | `get_sd_card_state`, `set_format_sd_card`                                                                                                                   |
@@ -625,49 +630,62 @@ useful checklist for feature detection. Modules and methods the plugin does not 
 | `OSD`                        | `get_time_is_enable`/`set_time_is_enable`, `get_logo_is_enable`/`set_logo_is_enable`                                                                        |
 | `dndSchedule`, `camSchedule` | `get_rules`, `add_rule`, `edit_rule`, `delete_rule`, `delete_all_rules`, `set_dnd_enable`                                                                   |
 | `upgrade`                    | `get_auto_upgrade`, `set_auto_upgrade`, `get_download_status`, `set_download_firmware`                                                                      |
-| `audio`                      | `set_mic_config`/`get_mic_config`; KC410S adds speaker configuration and chime                                                                              |
+| `audio`                      | `set_mic_config`/`get_mic_config` (KC410S also adds speaker configuration and chime)                                                                        |
 | `wireless`                   | `get_ap_list`, `set_uplink`/`get_uplink`, `get_uplink_rssi`                                                                                                 |
-| `debug`                      | `get_dev_status_info`, `get_http_server_switch`/`set_http_server_switch`, factory-mode calls                                                                |
+| `debug`                      | `get_dev_status_info`, `get_http_server_switch`/`set_http_server_switch`, plus factory-mode calls                                                           |
 
-`ptz` is registered on KC410S and KC420WS and not on the KD110 doorbell; KC420WS's `ptz` adds
-tracking and patrol (`get_ptz_tracking_is_enable`, `get_patrol_attr`/`set_patrol_attr`,
-`set_motor_rectify`, `set_motor_reset`, `set_private_position`). Both also register
-`get_position` and `set_target`, which is at odds with the "there is no absolute position
-command" note above - worth trying on a pan/tilt camera before writing it off.
+The `ptz` module is present on the KC410S and KC420WS (and absent on the KD110 doorbell). The
+KC420WS adds tracking and patrol methods (`get_ptz_tracking_is_enable`,
+`get_patrol_attr`/`set_patrol_attr`, `set_motor_rectify`, `set_motor_reset`,
+`set_private_position`). Both pan/tilt builds also register `get_position` and `set_target`; these
+have not yet been tested against hardware, so absolute positioning may be supported even though
+this plugin only uses step moves and presets.
 
 #### LINKIE2 error codes
 
-| Code               | Meaning                                                                                       |
-| ------------------ | --------------------------------------------------------------------------------------------- |
-| `0`                | Success.                                                                                      |
-| `-10008`           | "Unsupported API call." Unknown module or unknown method. It doesn't prove the module exists. |
-| `-40919`           | The camera is turned off.                                                                     |
-| `-40700`, `-40706` | Missing or invalid time parameter (see motion).                                               |
-| `-40709`           | "Other error." Returned sporadically by `vod.get_detect_event_state`; transient.              |
-| `-41203`           | Invalid PTZ argument, or the axis is at its end stop.                                         |
+| Code               | Meaning                                                                                                        |
+| ------------------ | -------------------------------------------------------------------------------------------------------------- |
+| `0`                | Success.                                                                                                       |
+| `-10008`           | "Unsupported API call." Unknown module or unknown method (receiving this does not prove the module exists).    |
+| `-40919`           | The camera is turned off.                                                                                      |
+| `-40700`, `-40706` | Missing or invalid time parameter (see motion).                                                                |
+| `-40709`           | "Other error." Returned sporadically by `vod.get_detect_event_state`; transient.                               |
+| `-41203`           | Invalid PTZ argument, or the axis is already at its end stop.                                                  |
 
-The codes are the same on KC410S, KC420WS and KD110.
+These error codes are identical across the KC410S, KC420WS, and KD110.
 
 #### Do not use
 
-`relay.get_preview_snapshot` starts an upload of a snapshot to TP-Link's cloud. Use the local
-[snapshot](#snapshot-get-httpsstreamsnapshotjpg) instead.
+`relay.get_preview_snapshot` triggers a snapshot upload to TP-Link's cloud. Use the local
+[snapshot](#snapshot-get-httpsstreamsnapshotjpg) endpoint instead.
 
 ## Matter-era switches and plugs (KLAP)
 
-This section is static analysis of the vendor OTA images, not a tested driver: no device was
-contacted. See [References](#references) for the images and the scripts that read them.
+> **Note:** This section is based on static analysis of vendor OTA firmware images rather than live
+> testing against physical devices. See [References](#references) for the images and analysis
+> scripts.
 
-KS205 1.1.1, KS225 1.1.1 and EP40M 1.1.0 run on a Realtek Ameba-Z2 and are the models Apple
-Home commissions over Matter. They still run a device-local HTTP server: TP-Link's own discovery
-handler listens on port 20002 and answers with a JSON object (not the XOR-AB sysinfo envelope)
+Newer Matter-capable switches and plugs—specifically KS205 (1.1.1), KS225 (1.1.1), and EP40M
+(1.1.0)—run on a Realtek Ameba-Z2 SoC and support Matter commissioning (for example, in Apple
+Home). Unlike earlier Kasa smart home devices, the legacy port 9999 interface is not compiled into
+their firmware at all (`get_sysinfo` does not exist anywhere in these images). By contrast, the
+older KS230V2 (1.0.11) still uses `get_sysinfo` and registers no HTTP routes.
+
+### Discovery (port 20002)
+
+These devices still run a local HTTP server alongside TP-Link's newer discovery handler on port
+20002. Instead of the XOR-obfuscated `get_sysinfo` envelope, port 20002 replies with a JSON object
 containing `device_id`, `owner`, `model_name`, `device_model`, `mac`, `is_support_iot_cloud`,
-`protocol_version`, `factory_default` and a `mgt_encrypt_schm` block with `http_port: 80`,
-`lv: 2`, `encrypt_type: KLAP` and `is_support_https: 0`. The legacy command interface, however,
-is not compiled in: `get_sysinfo` does not appear anywhere in those images. KS230V2 1.0.11 is
-the opposite: it has `get_sysinfo` and registers no HTTP routes at all.
+`protocol_version`, `factory_default`, and a `mgt_encrypt_schm` block advertising:
 
-Routes taken from the callback table in the image header:
+- `http_port: 80`
+- `lv: 2`
+- `encrypt_type: "KLAP"`
+- `is_support_https: 0`
+
+### HTTP routes
+
+Routes extracted from the callback table in each firmware image header:
 
 | Build                    | Routes                                                                    | Login scheme advertised                  |
 | ------------------------ | ------------------------------------------------------------------------- | ---------------------------------------- |
@@ -677,29 +695,43 @@ Routes taken from the callback table in the image header:
 | KS225 1.0.0, KS205 1.0.0 | `/`, `/app`, `/net` only                                                  | `mgt_encrypt_schm` block, no `KLAP` name |
 | KS230V2 1.0.11           | none                                                                      | none                                     |
 
-**`POST /app/handshake1`** - a JSON body is looked up for `username_sha1str`,
-`password_sha1str`, `username_md5str` and `is_default`. The username hash has to be 40
-characters; if it is not, the MD5 field is used instead. The device computes SHA-1 of the
-username and password in its own account record and compares them with what was sent. An
-account record that was never bound falls back to the factory default
-`test@tp-link.net` / `test`. On success the reply is 48 raw bytes - a 16-byte nonce followed by
-a 32-byte digest - plus `Set-Cookie: TP_SESSIONID=<session>;TIMEOUT=<seconds>`. A rejected
-login returns `{"error_code":9999}`; the firmware does not use a distinct status code for it.
+### KLAP handshake and requests
 
-**`POST /app/handshake2`** - needs the `TP_SESSIONID` cookie and a 32-byte body, which is
-compared against a SHA-256 over the handshake seeds and the stored session key. Success moves
-the session to state 2 and the reply carries the `lsk` and `ldk` keys that later requests use
-to encrypt their payloads.
+1. **`POST /app/handshake1`** — Authenticates the client and begins a session.
+   - Expects a JSON body with `username_sha1str`, `password_sha1str`, `username_md5str`, and
+     `is_default`.
+   - If `username_sha1str` is not 40 characters (a full SHA-1 hex digest), the device falls back to
+     `username_md5str`.
+   - The device hashes the username and password from its stored account record using SHA-1 and
+     compares them against the request. If the device has never been bound to a cloud account, it
+     falls back to the factory default `test@tp-link.net` / `test`.
+   - **Success:** Returns 48 raw bytes (a 16-byte nonce followed by a 32-byte digest) and a
+     `Set-Cookie: TP_SESSIONID=<session>;TIMEOUT=<seconds>` header.
+   - **Failure:** Returns `{"error_code":9999}` (the firmware does not use a distinct status code
+     for rejected logins).
 
-**`POST /app/request`** - commands on the established session.
+2. **`POST /app/handshake2`** — Completes mutual verification and exchanges session keys.
+   - Requires the `TP_SESSIONID` cookie from step 1 and a 32-byte request body.
+   - The device compares that 32-byte body against a SHA-256 digest computed over the handshake
+     seeds and the stored session key.
+   - **Success:** Moves the session into its established state (internal state 2) and returns the
+     `lsk` and `ldk` keys used to encrypt subsequent request payloads.
 
-How the handshake2 digest is built is the one thing the pseudocode does not pin down, so a
-real client needs a device to confirm it. What is settled: nothing in the image gates the
-HTTP server on Matter state, the credentials it checks are the hashes the TP-Link cloud binding
-writes into the device (`/common/v1/bindDevice`, `/common/v3/bind`, `/common/v3/verifyBindCode`),
-and there is no local way to set a password. Matter pairing itself is announced over mDNS
-(`_matterc._udp`, port 5353), so a device already commissioned in a Matter fabric can be
-controlled locally by a second commissioner in the same fabric without touching TP-Link at all.
+3. **`POST /app/request`** — Sends encrypted device commands over the established session.
+
+### Implementation notes
+
+- **Open question:** Static analysis does not completely pin down how the `handshake2` SHA-256
+  digest inputs are assembled, so anyone implementing a client will need to confirm that step
+  against real hardware.
+- **Independent of Matter state:** Nothing in the firmware disables the local HTTP server based on
+  whether the device has been commissioned over Matter.
+- **Cloud-bound credentials only:** The credential hashes verified by KLAP are written during
+  TP-Link cloud binding (`/common/v1/bindDevice`, `/common/v3/bind`, `/common/v3/verifyBindCode`).
+  There is no local endpoint to set or change the password.
+- **Local control via Matter:** Devices advertise Matter commissioning over mDNS (`_matterc._udp`,
+  port 5353). Once commissioned into a Matter fabric, a second commissioner in the same fabric can
+  control the device locally without using TP-Link's protocol or credentials at all.
 
 ## Tested devices
 
@@ -713,22 +745,19 @@ controlled locally by a second commissioner in the same fabric without touching 
 | 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name`                               |
 | Energy-monitoring plug        | KP115(US) hw 1.0   | relay, energy monitoring, discovery                                             |
 
-The KS205, KS225 and EP40M models in the KLAP section have not been tested here; they are not
-found by discovery, so nothing in the plugin reaches them.
+The Matter-era models (KS205, KS225, EP40M) described in the KLAP section have not been tested with
+this plugin; because they do not answer port 9999 discovery, the plugin cannot reach them.
 
 ## References
 
-- [go2rtc `pkg/kasa`](https://github.com/AlexxIT/go2rtc/tree/master/pkg/kasa): the camera
-  stream format.
-- The smart home protocol is the widely documented legacy TP-Link "smarthome" format, also
-  implemented by [python-kasa](https://github.com/python-kasa/python-kasa).
-- The camera and KLAP claims above were checked against the vendor OTA images (KC410S,
-  KC420WS, KD110, KS205, KS225, EP40M, KS230V2) in the
-  [kasa-firmware](https://github.com/svilgelm/kasa-firmware) archive: `ulinkied` and
-  `libtpsocket.so` for the camera endpoints and authentication, the Ameba-Z2 images for the
-  switch/plug route table and the KLAP handshake
-  (`reports/local-auth-server-side.md`, `scripts/route_table.py`,
-  `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
-- Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`,
-  `src/iot/`, `src/camera/api.ts`, `src/camera/intercom.ts`, `src/camera/linkie.ts`,
-  `src/camera/http.ts`.
+- [go2rtc `pkg/kasa`](https://github.com/AlexxIT/go2rtc/tree/master/pkg/kasa): camera stream format.
+- Legacy TP-Link smart home protocol, also implemented by
+  [python-kasa](https://github.com/python-kasa/python-kasa).
+- Firmware analysis: the camera and KLAP findings above were verified against vendor OTA images
+  (KC410S, KC420WS, KD110, KS205, KS225, EP40M, KS230V2) in the
+  [kasa-firmware](https://github.com/svilgelm/kasa-firmware) archive—specifically `ulinkied` and
+  `libtpsocket.so` for camera endpoints and authentication, and the Ameba-Z2 images for the
+  switch/plug route table and KLAP handshake (`reports/local-auth-server-side.md`,
+  `scripts/route_table.py`, `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
+- Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`, `src/iot/`,
+  `src/camera/api.ts`, `src/camera/intercom.ts`, `src/camera/linkie.ts`, `src/camera/http.ts`.
