@@ -338,6 +338,12 @@ used here challenge with Digest (which would require obtaining a nonce from a `4
 Unlike LINKIE2, the audio-only endpoint responds to unauthenticated requests with `401 Unauthorized`
 and `WWW-Authenticate: Basic realm="smarthome@tp-link.com"`.
 
+The credential cannot be changed from the LAN. `ulinkied` has a `set_change_local_password` method,
+but it rejects anything that is not the cloud passthrough channel (`set_change_local_password must be
+called by passthrough`); the per-service credentials are read from the camera's UCI account entry,
+which only the `account.bind` / `account_change` / `account.check_new_password` paths in `ucloud`
+write. `ulinkied` also publishes `/data/NOAUTH.json`, the list of endpoints that need no credential.
+
 ### Live stream: `GET /https/stream/mixed`
 
 ```
@@ -719,6 +725,30 @@ Routes extracted from the callback table in each firmware image header:
 
 3. **`POST /app/request`** — Sends encrypted device commands over the established session.
 
+### Where the credential comes from
+
+There is no endpoint that sets, changes, or resets the credential. The account record (`username`,
+`password`, `username_sha1str`, `password_sha1str`, `username_md5str`, `password_md5str`,
+`account_id`, `bind_code`) is written only by components on the internal protocol bus, all of them
+fed from TP-Link's cloud:
+
+- `login_device`, carried inside `securePassthrough` (`0x9b05a0a0`): the cloud sends the account
+  username and password in plain text, AES-CBC-encrypted with the session key; the device stores them
+  and their digests.
+- `set_account_info` (`0x9b0573e4`): same, from the `iot_cloud` component.
+- `unbindDevice` (`0x9b05f424`): a successful unbind zeroes the credential fields.
+- Default seeding (`0x9b05ad18`, `0x9b05b2c0`, `0x9b05bf0c`): when the record is empty, the firmware
+  installs `test@tp-link.net` / `test` and their SHA-1 digests. A device that has never been bound to
+  an account therefore authenticates with those factory defaults.
+
+Resetting a device means clearing that record (`0x9b05bf0c` restores the defaults), and the only
+triggers are the app, the cloud unbind endpoints, `sys_reset`, `set_factory_mode`, or the physical
+reset button (`button:rst` in the device's static description). Nothing reachable from the LAN does it.
+
+The practical consequence: the credential you use for a KLAP device is whatever TP-Link account the
+device is bound to. Binding is a cloud operation, so you cannot put your own credential on an
+unpaired device without going through the app.
+
 ### Implementation notes
 
 - **Open question:** Static analysis does not completely pin down how the `handshake2` SHA-256
@@ -726,9 +756,9 @@ Routes extracted from the callback table in each firmware image header:
   against real hardware.
 - **Independent of Matter state:** Nothing in the firmware disables the local HTTP server based on
   whether the device has been commissioned over Matter.
-- **Cloud-bound credentials only:** The credential hashes verified by KLAP are written during
-  TP-Link cloud binding (`/common/v1/bindDevice`, `/common/v3/bind`, `/common/v3/verifyBindCode`).
-  There is no local endpoint to set or change the password.
+- **Credentials come from the cloud bind:** the hashes KLAP verifies are written during binding
+  (`/common/v1/bindDevice`, `/common/v3/bind`, `/common/v3/verifyBindCode`). See
+  [Where the credential comes from](#where-the-credential-comes-from).
 - **Local control via Matter:** Devices advertise Matter commissioning over mDNS (`_matterc._udp`,
   port 5353). Once commissioned into a Matter fabric, a second commissioner in the same fabric can
   control the device locally without using TP-Link's protocol or credentials at all.

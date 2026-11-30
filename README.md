@@ -94,7 +94,9 @@ If a device stops answering after a firmware update (seen on KP115 firmware 1.1.
 Matter-capable switches and plugs (KS205, KS225, EP40M) are a different case: their firmware has
 no 9999 interface at all, so they can't be discovered or driven this way. They do run a local
 HTTP server with a KLAP login handshake, documented in
-[docs/PROTOCOL.md](docs/PROTOCOL.md#matter-era-switches-and-plugs-klap).
+[docs/PROTOCOL.md](docs/PROTOCOL.md#matter-era-switches-and-plugs-klap). Its credential is the
+TP-Link account the device is bound to, and the firmware has no way to set or reset it from the
+network.
 
 [docs/PROTOCOL.md](docs/PROTOCOL.md) documents every endpoint the plugin uses, in enough
 detail to write a driver in another language.
