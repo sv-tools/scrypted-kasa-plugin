@@ -5,14 +5,18 @@ Kasa devices, in enough detail to write a driver in any language. Nothing here n
 TP-Link cloud at runtime; cameras only need the Kasa account email and password, which they
 check locally.
 
-Two unrelated protocol families are covered:
+Three protocol families are described here; the plugin speaks the first two:
 
-| Family                                                               | Devices                              | Transport                     | Auth                     |
-| -------------------------------------------------------------------- | ------------------------------------ | ----------------------------- | ------------------------ |
-| [Smart home (IOT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON | none                     |
-| [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443  | Kasa account, HTTP Basic |
+| Family                                                               | Devices                              | Transport                     | Auth                       |
+| -------------------------------------------------------------------- | ------------------------------------ | ----------------------------- | -------------------------- |
+| [Smart home (IOT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON | none                       |
+| [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443  | Kasa account, HTTP Basic   |
+| [Matter-era switches and plugs](#matter-era-switches-and-plugs-klap) | KS205, KS225, EP40M                  | HTTP on TCP 80, KLAP          | Kasa account, SHA-1 hashes |
 
-Both families answer the same [UDP discovery](#discovery-udp-9999) probe.
+Cameras and smart home devices answer the same [UDP discovery](#discovery-udp-9999) probe.
+The Matter-era switches and plugs do not listen on 9999 at all, which is why they never appear
+in discovery; their interface is documented at the end of this file so a future driver has
+something to start from.
 
 The devices this has been used with are listed under [Tested devices](#tested-devices).
 
@@ -28,6 +32,7 @@ The devices this has been used with are listed under [Tested devices](#tested-de
     - [Audio-only stream](#audio-only-stream-get-httpsstreamaudiowavpcm)
     - [Talk (two-way audio)](#talk-post-httpsspeakeraudiog711block)
     - [LINKIE2 control API](#linkie2-control-api-post-datalinkie2json)
+- [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap)
 - [Tested devices](#tested-devices)
 - [References](#references)
 
@@ -60,6 +65,13 @@ d0f281f88bff9af7d5ef94b6d1b4c09fec95e68fe187e8caf08bf68bf6
 Send the encrypted `{"system":{"get_sysinfo":{}}}` (exactly the test vector above, no length
 prefix) as a UDP datagram to port 9999. Every Kasa device on the network replies from port
 9999 with one datagram: the encrypted JSON of its system info.
+
+Only devices that still carry the legacy `system.get_sysinfo` command answer. In camera
+firmware the probe is served by `ulinkied`, which registers `ulinkied://0.0.0.0:9999/` (the
+UDP path) and `tcpd://0.0.0.0:9999/` (the TCP path) and logs "linkie UDP doesn't support your
+linkie conntent except [system -- get_sysinfo]" for anything else. The Matter-era switches and
+plugs have no 9999 listener and no `get_sysinfo` anywhere in the image, so they are invisible
+to this probe; see [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap).
 
 Addressing:
 
@@ -147,7 +159,9 @@ contains `DIM`, or `dev_name` contains `dimmer`. The last check is needed for th
 - Don't send concurrent requests to one device: parallel connections occasionally race and
   lose a reply.
 - Some newer firmware (seen on KP115 1.1.1) closes TCP and UDP 9999 until **Third-party
-  Compatibility** is turned on in the Kasa app (Me → Settings).
+  Compatibility** is turned on in the Kasa app (Me → Settings). The Matter-era KS205/KS225/EP40M
+  are not a matter of the toggle: those images contain no 9999 listener at all, see
+  [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap).
 
 Framed test vector for `{"system":{"get_sysinfo":{}}}`:
 
@@ -270,6 +284,16 @@ A camera serves three HTTPS endpoints, each on its own port:
 | 18443 | `/https/speaker/audio/g711block` | talk to the camera's speaker                        | MD5               |
 | 10443 | `/data/LINKIE2.json`             | control API (LED, spotlight, siren, PTZ, motion, …) | MD5               |
 
+The firmware backs this up: `ulinkied` registers the control API on `httpds://0.0.0.0:10443/`
+and serves `/data/LINKIE.json` (the older envelope) alongside `/data/LINKIE2.json`, while the
+media service answers the stream internally on `127.0.0.1:8088` (`/vod/data/mixstream`,
+`/vod/data/picturestream`) and the speaker on `127.0.0.1:8081`; the `/https/...` paths are the
+front-end in front of them. 10443 is a literal in `ulinkied`, whereas 19443 and 18443 do not
+appear as literals anywhere in the firmware - `ulinkied` reads them from configuration
+(`local_server_port`, `pri_port`, `pub_port`), so a camera is not guaranteed to use exactly
+these ports. `ulinkied` also registers a `/data/NOAUTH.json` handler for calls it logs as
+"don't need to be authorized".
+
 Common to all of them:
 
 - TLS with a **self-signed certificate**. There is nothing to validate it against, so
@@ -299,6 +323,13 @@ Example for `user@example.com` / `secret`:
 stream:  Basic dXNlckBleGFtcGxlLmNvbTpjMlZqY21WMA==
 control: Basic dXNlckBleGFtcGxlLmNvbTo1ZWJlMjI5NGVjZDBlMGYwOGVhYjc2OTBkMmE2ZWU2OQ==
 ```
+
+The firmware explains why the two encodings are not interchangeable: `libtpsocket.so` stores one
+credential string per service, and `tphttp_authentication_check` (for Basic) is a plain
+`strcmp` of the decoded `user:password` against it. A service registered with the MD5 of the
+password therefore only ever matches the MD5 form. The same library also implements HTTP Digest
+(`Digest realm="smarthome@tp-link.com", qop=..., nonce=..., opaque=...`, MD5-based), but the
+endpoints the plugin uses never challenge with it, and Digest would need the nonce from a 401.
 
 The audio-only endpoint answers a request without credentials with `401 Unauthorized` and
 `WWW-Authenticate: Basic realm="smarthome@tp-link.com"`.
@@ -576,6 +607,34 @@ Motion details:
   poll succeeds. Treat both as a transient failure.
 - Doorbell presses (KD110) are reported only through `is_moving`; there is no separate ring event.
 
+#### Modules the firmware registers
+
+The dispatch table inside `ulinkied` lists every module and method a build accepts, which is a
+useful checklist for feature detection. Modules and methods the plugin does not use:
+
+| Module                       | Registered methods (beyond the ones above)                                                                                                                  |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `motionDetect`               | `get_is_enable`/`set_is_enable`, `get_sensitivity`/`set_sensitivity`, `get_sensitivity_level`, `get_min_trigger_time`, `get_detect_area`/`set_detect_area`  |
+| `intelligence`               | `get_intelligence_list`, `get_pd_enable`/`set_pd_enable`, `get_bcd_enable`, `get_psd_enable` and their sensitivity and area setters (person, baby cry, pet) |
+| `dayNight`                   | KC420WS also has `get_night_vision_mode`/`set_night_vision_mode`, `get_force_lamp_time`/`set_force_lamp_time`, `get_lamp_status`                            |
+| `siren`                      | only on KC420WS; besides `set_state`/`get_state` there is `set_state_with_duration`, `set_config`/`get_config`                                              |
+| `videoControl`               | `get_resolution`/`set_resolution`, `get_rotation_degree`/`set_rotation_degree`, `get_LDC_attr`/`set_LDC_attr`, `get_power_frequency`                        |
+| `vod`                        | `get_record_zone_range`/`_brief`/`_list`, `get_detect_zone_*`, `set_start_playback`/`set_pause_playback`/`set_download_playback`, `get_playback_info`       |
+| `sdCard`                     | `get_sd_card_state`, `set_format_sd_card`                                                                                                                   |
+| `dateTime`                   | `get_time`, `set_time`, `get_time_zone`, `set_time_zone`, `get_status`                                                                                      |
+| `OSD`                        | `get_time_is_enable`/`set_time_is_enable`, `get_logo_is_enable`/`set_logo_is_enable`                                                                        |
+| `dndSchedule`, `camSchedule` | `get_rules`, `add_rule`, `edit_rule`, `delete_rule`, `delete_all_rules`, `set_dnd_enable`                                                                   |
+| `upgrade`                    | `get_auto_upgrade`, `set_auto_upgrade`, `get_download_status`, `set_download_firmware`                                                                      |
+| `audio`                      | `set_mic_config`/`get_mic_config`; KC410S adds speaker configuration and chime                                                                              |
+| `wireless`                   | `get_ap_list`, `set_uplink`/`get_uplink`, `get_uplink_rssi`                                                                                                 |
+| `debug`                      | `get_dev_status_info`, `get_http_server_switch`/`set_http_server_switch`, factory-mode calls                                                                |
+
+`ptz` is registered on KC410S and KC420WS and not on the KD110 doorbell; KC420WS's `ptz` adds
+tracking and patrol (`get_ptz_tracking_is_enable`, `get_patrol_attr`/`set_patrol_attr`,
+`set_motor_rectify`, `set_motor_reset`, `set_private_position`). Both also register
+`get_position` and `set_target`, which is at odds with the "there is no absolute position
+command" note above - worth trying on a pan/tilt camera before writing it off.
+
 #### LINKIE2 error codes
 
 | Code               | Meaning                                                                                       |
@@ -594,6 +653,54 @@ The codes are the same on KC410S, KC420WS and KD110.
 `relay.get_preview_snapshot` starts an upload of a snapshot to TP-Link's cloud. Use the local
 [snapshot](#snapshot-get-httpsstreamsnapshotjpg) instead.
 
+## Matter-era switches and plugs (KLAP)
+
+This section is static analysis of the vendor OTA images, not a tested driver: no device was
+contacted. See [References](#references) for the images and the scripts that read them.
+
+KS205 1.1.1, KS225 1.1.1 and EP40M 1.1.0 run on a Realtek Ameba-Z2 and are the models Apple
+Home commissions over Matter. They still run a device-local HTTP server: TP-Link's own discovery
+handler listens on port 20002 and answers with a JSON object (not the XOR-AB sysinfo envelope)
+containing `device_id`, `owner`, `model_name`, `device_model`, `mac`, `is_support_iot_cloud`,
+`protocol_version`, `factory_default` and a `mgt_encrypt_schm` block with `http_port: 80`,
+`lv: 2`, `encrypt_type: KLAP` and `is_support_https: 0`. The legacy command interface, however,
+is not compiled in: `get_sysinfo` does not appear anywhere in those images. KS230V2 1.0.11 is
+the opposite: it has `get_sysinfo` and registers no HTTP routes at all.
+
+Routes taken from the callback table in the image header:
+
+| Build                    | Routes                                                                    | Login scheme advertised                  |
+| ------------------------ | ------------------------------------------------------------------------- | ---------------------------------------- |
+| KS225 1.1.1              | `/`, `/app`, `/net`, `/app/handshake1`, `/app/handshake2`, `/app/request` | `KLAP`, `lv: 2`                          |
+| KS205 1.1.1              | same as KS225 1.1.1                                                       | `KLAP`, `lv: 2`                          |
+| EP40M 1.1.0              | `/net`, `/app/handshake1`, `/app/handshake2`, `/app/request`              | `KLAP`, `lv: 2`                          |
+| KS225 1.0.0, KS205 1.0.0 | `/`, `/app`, `/net` only                                                  | `mgt_encrypt_schm` block, no `KLAP` name |
+| KS230V2 1.0.11           | none                                                                      | none                                     |
+
+**`POST /app/handshake1`** - a JSON body is looked up for `username_sha1str`,
+`password_sha1str`, `username_md5str` and `is_default`. The username hash has to be 40
+characters; if it is not, the MD5 field is used instead. The device computes SHA-1 of the
+username and password in its own account record and compares them with what was sent. An
+account record that was never bound falls back to the factory default
+`test@tp-link.net` / `test`. On success the reply is 48 raw bytes - a 16-byte nonce followed by
+a 32-byte digest - plus `Set-Cookie: TP_SESSIONID=<session>;TIMEOUT=<seconds>`. A rejected
+login returns `{"error_code":9999}`; the firmware does not use a distinct status code for it.
+
+**`POST /app/handshake2`** - needs the `TP_SESSIONID` cookie and a 32-byte body, which is
+compared against a SHA-256 over the handshake seeds and the stored session key. Success moves
+the session to state 2 and the reply carries the `lsk` and `ldk` keys that later requests use
+to encrypt their payloads.
+
+**`POST /app/request`** - commands on the established session.
+
+How the handshake2 digest is built is the one thing the pseudocode does not pin down, so a
+real client needs a device to confirm it. What is settled: nothing in the image gates the
+HTTP server on Matter state, the credentials it checks are the hashes the TP-Link cloud binding
+writes into the device (`/common/v1/bindDevice`, `/common/v3/bind`, `/common/v3/verifyBindCode`),
+and there is no local way to set a password. Matter pairing itself is announced over mDNS
+(`_matterc._udp`, port 5353), so a device already commissioned in a Matter fabric can be
+controlled locally by a second commissioner in the same fabric without touching TP-Link at all.
+
 ## Tested devices
 
 | Device                        | Model              | What is used                                                                    |
@@ -606,12 +713,22 @@ The codes are the same on KC410S, KC420WS and KD110.
 | 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name`                               |
 | Energy-monitoring plug        | KP115(US) hw 1.0   | relay, energy monitoring, discovery                                             |
 
+The KS205, KS225 and EP40M models in the KLAP section have not been tested here; they are not
+found by discovery, so nothing in the plugin reaches them.
+
 ## References
 
 - [go2rtc `pkg/kasa`](https://github.com/AlexxIT/go2rtc/tree/master/pkg/kasa): the camera
   stream format.
 - The smart home protocol is the widely documented legacy TP-Link "smarthome" format, also
   implemented by [python-kasa](https://github.com/python-kasa/python-kasa).
+- The camera and KLAP claims above were checked against the vendor OTA images (KC410S,
+  KC420WS, KD110, KS205, KS225, EP40M, KS230V2) in the
+  [kasa-firmware](https://github.com/svilgelm/kasa-firmware) archive: `ulinkied` and
+  `libtpsocket.so` for the camera endpoints and authentication, the Ameba-Z2 images for the
+  switch/plug route table and the KLAP handshake
+  (`reports/local-auth-server-side.md`, `scripts/route_table.py`,
+  `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
 - Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`,
   `src/iot/`, `src/camera/api.ts`, `src/camera/intercom.ts`, `src/camera/linkie.ts`,
   `src/camera/http.ts`.

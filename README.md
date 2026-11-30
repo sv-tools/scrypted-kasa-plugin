@@ -91,6 +91,10 @@ Multi-outlet plug strips (HS300, KP303) aren't modeled yet — discovery skips t
 
 If a device stops answering after a firmware update (seen on KP115 firmware 1.1.1), turn on
 **Third-party Compatibility** in the Kasa app (**Me** → **Settings**) to reopen TCP/UDP 9999.
+Matter-capable switches and plugs (KS205, KS225, EP40M) are a different case: their firmware has
+no 9999 interface at all, so they can't be discovered or driven this way. They do run a local
+HTTP server with a KLAP login handshake, documented in
+[docs/PROTOCOL.md](docs/PROTOCOL.md#matter-era-switches-and-plugs-klap).
 
 [docs/PROTOCOL.md](docs/PROTOCOL.md) documents every endpoint the plugin uses, in enough
 detail to write a driver in another language.
