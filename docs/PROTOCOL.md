@@ -783,6 +783,22 @@ handshake hashes.)*
      `resp_sig == SHA256(sig || int32_be(seq) || resp_ciphertext)` and decrypt with `AES-128-CBC`
      using the same `key` and `iv`. HTTP `403` means the session expired; re-run `handshake1`/`2`.
 
+#### What the firmware does
+
+The live framing above is also visible in the Ameba-Z2 images, so it is not inferred from a client
+implementation. Addresses are KS225 1.1.1; `scripts/firmware_trace.py` prints each handler with its
+string operands resolved.
+
+- `handshake1` (`FUN_9b0589c0`) accepts the request only when the body totals `0x10` bytes, and
+  copies it into the session record as the client seed.
+- The credential digest is built inside that handler from the stored account record:
+  `FUN_9b04151c(buffer, 0x28, …)` over `SHA1(username) || SHA1(password)`.
+- The reply is a 48-byte buffer - device seed (16 bytes) followed by the SHA-256 of the two seeds
+  and the credential digest - plus the cookie built from the literal `TP_SESSIONID=%s;TIMEOUT=%d`.
+- `handshake2` (`FUN_9b058d20`) requires a `Cookie` value of exactly 45 characters whose first 13
+  are `TP_SESSIONID=`, and compares the 32-byte request body against that same SHA-256.
+- The `lsk` and `ldk` literals used for the session keys sit in the `handshake2` handler.
+
 #### SMART JSON commands (inside `/app/request`)
 
 | Purpose                   | Request                                                                                                              | Result                                                               |
@@ -846,6 +862,14 @@ discovery reply. They run TP-Link's TPAP (SPAKE2+) handshake over plain HTTP por
    `u32be(seq) || AES-128-CCM(key, base_nonce[0..8] || u32be(seq), utf8(json), tag=16)` carrying the
    same SMART JSON commands above.
 
+### Reading the firmware for TPAP
+
+The newest images the vendor CDN still serves are the 1.1.3 builds, and those contain only the KLAP
+server. The `Pake1` / `Pake2` / `Pake3` and `hasPBKDFParameters` strings in them belong to
+connectedhomeip's SPAKE2+ Matter commissioning, not to TP-Link's TPAP login. TPAP is only present
+in the 1.4.0 builds, whose object keys are not publicly reachable, so the TPAP description above
+comes from live devices rather than from the firmware archive.
+
 ### Implementation notes
 
 - **Independent of Matter state:** Nothing in the firmware disables the local HTTP server based on
@@ -888,7 +912,9 @@ discovery reply. They run TP-Link's TPAP (SPAKE2+) handshake over plain HTTP por
   switch/plug route table and KLAP handshake (`reports/local-auth-server-side.md`,
   `scripts/route_table.py`, `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
   `scripts/firmware_releases.py` and `scripts/firmware_index.py` record which vendor builds exist and
-  which ones the CDN still serves (`reports/firmware-releases.json`, `reports/firmware-index.json`).
+  which ones the CDN still serves (`reports/firmware-releases.json`, `reports/firmware-index.json`),
+  and `scripts/klap_probe.py` is a stdlib handshake client plus a mock server that mirrors the
+  firmware's handshake framing.
 - Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`, `src/shared/klap.ts`,
   `src/shared/tpap.ts`, `src/iot/`, `src/camera/api.ts`, `src/camera/intercom.ts`,
   `src/camera/linkie.ts`, `src/camera/http.ts`.
