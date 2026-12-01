@@ -39,10 +39,23 @@ import { KASA_LINKIE_CAMERA_OFF, KasaLinkieClient, KasaLinkieError, KasaPtzDirec
 import { KasaStreamHandle, registerLiveCleanup, spawnKasaStream } from './camera/stream';
 import { KasaBulb } from './iot/bulb';
 import { KasaDimmer } from './iot/dimmer';
+import { isKlapChildNativeId, KasaKlapDevice, KasaKlapDimmer, KasaKlapPlug, KasaKlapSwitch } from './iot/klap-device';
 import { KasaPlug } from './iot/plug';
 import { KASA_IOT_PORT } from './iot/protocol';
 import { KasaSwitch } from './iot/switch';
 import { discoverKasa, KasaDiscoveredDevice } from './shared/discovery';
+import {
+    discoverKlapDevices,
+    formatKlapProbeLog,
+    formatKlapScheme,
+    formatKlapSeedSummary,
+    KLAP_DEFAULT_HTTP_PORT,
+    KLAP_DEFAULT_USERNAME,
+    KlapCredentialCandidate,
+    KlapDiscoveredDevice,
+    KlapProbeReport,
+    probeKlapDevices,
+} from './shared/klap';
 import { formatKasaMac, renderKv } from './shared/readme';
 import { singleFlight } from './shared/single-flight';
 
@@ -180,14 +193,20 @@ class Deferred<T> {
 }
 
 // All values stored under the `kasaClass` storage key live in this union. classifyKasa()
-// only returns the four families that auto-discovery can detect from sysinfo; 'dimmer' is
-// added by adoptIotDevice() when the device exposes brightness, and the manual 'Add device'
-// dialog can persist any of the five.
-type KasaDeviceClass = 'camera' | 'plug' | 'switch' | 'dimmer' | 'bulb';
+// returns the four legacy families; 'dimmer' is added by adoptIotDevice() when the device
+// exposes brightness; the klap-* values identify Matter-era KLAP v2 devices; and the manual
+// 'Add device' dialog can persist any of them.
+type KasaLegacyIotClass = 'plug' | 'switch' | 'dimmer' | 'bulb';
+type KasaKlapClass = 'klap-plug' | 'klap-switch' | 'klap-dimmer';
+type KasaDeviceClass = 'camera' | KasaLegacyIotClass | KasaKlapClass;
 
-// Classify a discovered device by its sysinfo. Returns undefined for device families we
-// don't model (e.g. multi-outlet plug strips, hubs).
-function classifyKasa(d: KasaDiscoveredDevice): KasaDeviceClass | undefined {
+function normalizeMac(mac: string | undefined): string {
+    return mac ? mac.replace(/[:-]/g, '').toLowerCase() : '';
+}
+
+// Classify a discovered legacy UDP/9999 device by its sysinfo. Returns undefined for device
+// families we don't model (e.g. multi-outlet plug strips, hubs).
+function classifyKasa(d: KasaDiscoveredDevice): 'camera' | KasaLegacyIotClass | undefined {
     if (KASA_CAMERA_TYPES.has(d.type)) return 'camera';
     if (d.type === 'IOT.SMARTBULB') return 'bulb';
     if (d.type === 'IOT.SMARTPLUGSWITCH') {
@@ -201,6 +220,34 @@ function classifyKasa(d: KasaDiscoveredDevice): KasaDeviceClass | undefined {
         return 'plug';
     }
     return undefined;
+}
+
+// Classify a Matter-era KLAP device from its get_device_info response (when available) and
+// UDP/20002 discovery metadata.
+function classifyKlap(report: KlapProbeReport): KasaKlapClass {
+    const model = report.deviceInfo?.model || report.device.deviceModel || report.device.modelName || '';
+    const deviceType = report.deviceInfo?.type || report.device.deviceType || '';
+    if (typeof report.deviceInfo?.brightness === 'number' || /^KS225/i.test(model)) return 'klap-dimmer';
+    if (/SWITCH/i.test(deviceType) || /^(?:KS205|HS2\d\d|KS2\d\d)/i.test(model)) return 'klap-switch';
+    return 'klap-plug';
+}
+
+function klapDeviceShape(cls: KasaKlapClass): {
+    kasaClass: KasaKlapClass;
+    type: ScryptedDeviceType;
+    interfaces: ScryptedInterface[];
+} {
+    const interfaces = [ScryptedInterface.OnOff, ScryptedInterface.Settings, ScryptedInterface.Readme];
+    if (cls === 'klap-dimmer') {
+        interfaces.push(ScryptedInterface.Brightness);
+        return { kasaClass: 'klap-dimmer', type: ScryptedDeviceType.Light, interfaces };
+    }
+    if (cls === 'klap-switch') {
+        return { kasaClass: 'klap-switch', type: ScryptedDeviceType.Switch, interfaces };
+    }
+    // Plugs include DeviceProvider so multi-outlet models like EP40M can publish child outlets.
+    interfaces.push(ScryptedInterface.DeviceProvider);
+    return { kasaClass: 'klap-plug', type: ScryptedDeviceType.Outlet, interfaces };
 }
 
 function isDimmer(d: KasaDiscoveredDevice): boolean {
@@ -244,9 +291,9 @@ const CAMERA_INTERFACES = [
 // so what the list shows is what adoption creates. `device` is the discovery reply, when there
 // is one; a manually added device gets only what its chosen class implies.
 function iotDeviceShape(
-    cls: Exclude<KasaDeviceClass, 'camera'>,
+    cls: KasaLegacyIotClass,
     device?: KasaDiscoveredDevice,
-): { kasaClass: KasaDeviceClass; type: ScryptedDeviceType; interfaces: ScryptedInterface[] } {
+): { kasaClass: KasaLegacyIotClass; type: ScryptedDeviceType; interfaces: ScryptedInterface[] } {
     const interfaces = [ScryptedInterface.OnOff, ScryptedInterface.Settings, ScryptedInterface.Readme];
     if (cls === 'bulb') {
         interfaces.push(ScryptedInterface.Brightness);
@@ -380,10 +427,15 @@ class KasaCameraChild extends ScryptedDeviceBase implements OnOff {
     }
 }
 
-// Camera child devices share the parent's sysinfo. Anything that walks getNativeIds()
-// (refresh, migrations, inventory) must skip them or they get re-published / double-counted.
+// Child devices (camera spotlight/siren/privacy, multi-outlet KLAP sockets) share their
+// parent's identity/transport. Anything that walks getNativeIds() (refresh, migrations,
+// inventory) must skip them or they get re-published / double-counted.
 function isCameraChildNativeId(nativeId: string): boolean {
     return CAMERA_CHILD_KINDS.some(kind => nativeId.endsWith(CAMERA_CHILDREN[kind].suffix));
+}
+
+function isPluginChildNativeId(nativeId: string): boolean {
+    return isCameraChildNativeId(nativeId) || isKlapChildNativeId(nativeId);
 }
 
 // Scrypted PTZ magnitudes are -1..1; Kasa's set_move takes a 1..10 step size. Same
@@ -1613,6 +1665,11 @@ interface KasaDiscoveryEntry {
     timeout: NodeJS.Timeout;
 }
 
+interface KlapDiscoveryEntry {
+    report: KlapProbeReport;
+    timeout: NodeJS.Timeout;
+}
+
 // Kasa reports the hardware revision as sysinfo.hw_ver ("1.0", "2.0", ...). It is published
 // as DeviceInformation.version, which HomeKit surfaces as Hardware Revision.
 function sysinfoHwVer(device: KasaDiscoveredDevice): string | undefined {
@@ -1636,8 +1693,18 @@ class KasaPlugin
     extends ScryptedDeviceBase
     implements DeviceProvider, DeviceCreator, DeviceDiscovery, Readme, Settings
 {
-    devices = new Map<string, KasaCamera | KasaPlug | KasaSwitch | KasaDimmer | KasaBulb>();
+    devices = new Map<
+        string,
+        KasaCamera | KasaPlug | KasaSwitch | KasaDimmer | KasaBulb | KasaKlapPlug | KasaKlapSwitch | KasaKlapDimmer
+    >();
+    // Scrypted may invoke getDevice(nativeId) synchronously during onDeviceDiscovered(), before
+    // the caller can write `kasaClass` to per-device storage. Track in-flight registrations here
+    // so instantiateDevice() always picks the right class on first creation.
+    private pendingKasaClass = new Map<string, KasaDeviceClass>();
     discoveredDevices = new Map<string, KasaDiscoveryEntry>();
+    discoveredKlapDevices = new Map<string, KlapDiscoveryEntry>();
+    // Latest UDP/20002 discovery + KLAP probe results, surfaced on the plugin Readme tab.
+    private lastKlapReports: KlapProbeReport[] = [];
     // In-flight scan so concurrent scan=true calls share one network round-trip instead of
     // each kicking off its own broadcast + TCP sweep.
     private scanInFlight?: Promise<void>;
@@ -1670,7 +1737,7 @@ class KasaPlugin
     private async backfillHardwareVersion(): Promise<void> {
         if (this.storage.getItem('hardwareVersionBackfilled')) return;
         const needs = deviceManager.getNativeIds().some(nativeId => {
-            if (!nativeId || isCameraChildNativeId(nativeId)) return false;
+            if (!nativeId || isPluginChildNativeId(nativeId)) return false;
             const state = deviceManager.getDeviceState(nativeId);
             return !!state && !state.info?.version;
         });
@@ -1706,22 +1773,65 @@ class KasaPlugin
     private refreshAllDevices = singleFlight(() => this.refreshAllDevicesInternal());
 
     private async refreshAllDevicesInternal(): Promise<void> {
-        this.console.log('refresh: running UDP discovery sweep');
-        const responses = await discoverKasa(2500, this.console).catch(e => {
-            this.console.error('refresh: discovery failed', e);
-            return [] as KasaDiscoveredDevice[];
-        });
+        this.console.log('refresh: running UDP discovery sweep (9999 + 20002)');
+        const [responses, klapResponses] = await Promise.all([
+            discoverKasa(2500, this.console).catch(e => {
+                this.console.error('refresh: UDP 9999 discovery failed', e);
+                return [] as KasaDiscoveredDevice[];
+            }),
+            discoverKlapDevices(2500, this.console).catch(e => {
+                this.console.error('refresh: UDP 20002 discovery failed', e);
+                return [] as KlapDiscoveredDevice[];
+            }),
+        ]);
 
-        // Auto-discovered devices use the Kasa deviceId as their nativeId, but
-        // manually-created ones (createDevice) get a random nativeId — those would
-        // never match here. Build a MAC index too so we can fall back to matching by
-        // the MAC the device's `info` was stamped with.
-        const normalizeMac = (mac: string | undefined): string => (mac ? mac.replace(/[:-]/g, '').toLowerCase() : '');
-        const byDeviceId = new Map(responses.map(r => [r.deviceId, r]));
-        const byMac = new Map<string, KasaDiscoveredDevice>();
+        interface RefreshCandidate {
+            deviceId: string;
+            address: string;
+            model?: string;
+            mac?: string;
+            firmware?: string;
+            version?: string;
+            smartTransport?: 'KLAP' | 'TPAP';
+            httpPort?: number;
+        }
+
+        // Auto-discovered devices use deviceId as their nativeId, while manually-created ones
+        // get a random nativeId — index by both deviceId and normalized MAC. Legacy UDP/9999
+        // replies take precedence over UDP/20002 when a device answers both (9999 carries sw_ver
+        // and hw_ver directly), while preserving any UDP/20002 smart transport metadata.
+        const byDeviceId = new Map<string, RefreshCandidate>();
+        const byMac = new Map<string, RefreshCandidate>();
+        const register = (c: RefreshCandidate, overwrite: boolean) => {
+            if (overwrite || !byDeviceId.has(c.deviceId)) byDeviceId.set(c.deviceId, c);
+            const k = normalizeMac(c.mac);
+            if (k && (overwrite || !byMac.has(k))) byMac.set(k, c);
+        };
+        for (const r of klapResponses) {
+            register(
+                {
+                    deviceId: r.deviceId,
+                    address: r.address,
+                    model: r.deviceModel || r.modelName,
+                    mac: r.mac,
+                    smartTransport: r.isTpap ? 'TPAP' : r.isKlap ? 'KLAP' : undefined,
+                    httpPort: r.encryptScheme?.httpPort,
+                },
+                false,
+            );
+        }
         for (const r of responses) {
-            const k = normalizeMac(r.mac);
-            if (k) byMac.set(k, r);
+            register(
+                {
+                    deviceId: r.deviceId,
+                    address: r.address,
+                    model: r.model,
+                    mac: r.mac,
+                    firmware: r.firmware,
+                    version: sysinfoHwVer(r),
+                },
+                true,
+            );
         }
 
         // Prefer the freshly-observed string when it's non-empty, otherwise keep the
@@ -1735,9 +1845,9 @@ class KasaPlugin
         const missing: string[] = [];
         for (const nativeId of deviceManager.getNativeIds()) {
             if (!nativeId) continue;
-            // Camera children (spotlight / siren / privacy) share the parent camera's sysinfo and are
-            // already maintained by KasaCamera.refreshChildDevices.
-            if (isCameraChildNativeId(nativeId)) continue;
+            // Child devices (camera spotlight/siren/privacy, KLAP multi-outlet sockets) share
+            // their parent's identity and are maintained by their parent.
+            if (isPluginChildNativeId(nativeId)) continue;
             const state = deviceManager.getDeviceState(nativeId);
             if (!state) continue;
 
@@ -1763,7 +1873,7 @@ class KasaPlugin
                 // address is the whole point of the refresh.
                 ip: fresh.address,
                 firmware: preferStr(fresh.firmware, existing.firmware),
-                version: preferStr(sysinfoHwVer(fresh), existing.version),
+                version: preferStr(fresh.version, existing.version),
             };
 
             // Metadata only; the interface list stays as it is.
@@ -1771,15 +1881,38 @@ class KasaPlugin
 
             // Keep per-device storage in sync — that's what the device classes actually
             // use to connect. Update the in-memory storageSettings too if the device is
-            // already instantiated, otherwise it would keep using the stale IP until
+            // already instantiated, otherwise it would keep using the stale IP/protocol until
             // restarted.
             const storage = deviceManager.getDeviceStorage(nativeId);
             const prevIp = storage?.getItem('ip');
             storage?.setItem('ip', fresh.address);
+
+            const kasaClass = storage?.getItem('kasaClass') || '';
+            const isSmartDevice = kasaClass.startsWith('klap-');
+            const prevTransport = storage?.getItem('transport') || 'KLAP';
+            const transportChanged = isSmartDevice && !!fresh.smartTransport && fresh.smartTransport !== prevTransport;
+            if (transportChanged && fresh.smartTransport) {
+                storage?.setItem('transport', fresh.smartTransport);
+                this.console.log(
+                    `refresh: ${state.name || nativeId} protocol changed ${prevTransport} -> ${fresh.smartTransport}`,
+                );
+            }
+            if (isSmartDevice && fresh.httpPort) {
+                storage?.setItem('port', String(fresh.httpPort));
+            }
+
             const dev = this.devices.get(nativeId);
             if (dev?.storageSettings) {
                 dev.storageSettings.values.ip = fresh.address;
                 if (dev instanceof KasaCamera && prevIp && prevIp !== fresh.address) dev.closeStreams();
+                if (dev instanceof KasaKlapDevice) {
+                    if (transportChanged && fresh.smartTransport) {
+                        dev.storageSettings.values.transport = fresh.smartTransport;
+                    }
+                    if (fresh.httpPort) dev.storageSettings.values.port = fresh.httpPort;
+                    if (transportChanged || (prevIp && prevIp !== fresh.address)) dev.resetClient();
+                    dev.refreshState().catch(() => {});
+                }
             }
 
             updated++;
@@ -1796,9 +1929,8 @@ class KasaPlugin
     private async migrateAddReadme(): Promise<void> {
         for (const nativeId of deviceManager.getNativeIds()) {
             if (!nativeId) continue;
-            // Camera children only expose OnOff — no Readme to add. They're
-            // re-published by KasaCamera.refreshChildDevices anyway.
-            if (isCameraChildNativeId(nativeId)) continue;
+            // Child devices only expose OnOff — no Readme to add.
+            if (isPluginChildNativeId(nativeId)) continue;
             const state = deviceManager.getDeviceState(nativeId);
             if (!state) continue;
             const provided = state.providedInterfaces || [];
@@ -1826,7 +1958,7 @@ class KasaPlugin
 
         for (const nativeId of deviceManager.getNativeIds()) {
             if (!nativeId) continue;
-            if (isCameraChildNativeId(nativeId)) continue;
+            if (isPluginChildNativeId(nativeId)) continue;
 
             const state = deviceManager.getDeviceState(nativeId);
             if (!state) continue;
@@ -1893,6 +2025,47 @@ class KasaPlugin
         }
 
         if (total === 0) lines.push('_No devices adopted yet._');
+
+        if (this.lastKlapReports.length) {
+            if (total === 0) lines.push('');
+            const klapHeaders = ['Model', 'Name', 'IP', 'MAC', 'Scheme', 'Auth', 'Firmware'];
+            const klapRows: string[][] = [
+                klapHeaders,
+                ...this.lastKlapReports.map(r => {
+                    const d = r.device;
+                    const authStr =
+                        r.transport === 'unknown'
+                            ? 'unsupported'
+                            : r.seedProbe
+                              ? formatKlapSeedSummary(r.seedProbe)
+                              : r.infoError
+                                ? `err: ${r.infoError}`
+                                : 'credentials required';
+                    return [
+                        d.deviceModel || d.modelName || d.deviceType || '?',
+                        r.deviceInfo?.nickname || '-',
+                        d.address,
+                        formatKasaMac(d.mac),
+                        formatKlapScheme(d),
+                        authStr,
+                        r.deviceInfo?.fwVer || '-',
+                    ];
+                }),
+            ];
+            const klapWidths = klapHeaders.map((_, col) => Math.max(...klapRows.map(r => r[col].length)));
+            lines.push(
+                `## Discovered UDP 20002 devices (${this.lastKlapReports.length})`,
+                '',
+                'KLAP and TPAP devices found on UDP 20002 during the last discovery scan.',
+                '',
+                '```',
+            );
+            for (const row of klapRows) {
+                lines.push(row.map((cell, col) => cell.padEnd(klapWidths[col])).join('  '));
+            }
+            lines.push('```', '');
+        }
+
         return lines.join('\n');
     }
 
@@ -1901,7 +2074,7 @@ class KasaPlugin
             {
                 key: 'kasaClass',
                 title: 'Type',
-                choices: ['Camera', 'Plug', 'Switch', 'Dimmer', 'Bulb'],
+                choices: ['Camera', 'Plug', 'Switch', 'Dimmer', 'Bulb', 'KLAP Plug', 'KLAP Switch', 'KLAP Dimmer'],
                 value: 'Camera',
             },
             {
@@ -1932,6 +2105,9 @@ class KasaPlugin
                     Switch: 'switch',
                     Dimmer: 'dimmer',
                     Bulb: 'bulb',
+                    'KLAP Plug': 'klap-plug',
+                    'KLAP Switch': 'klap-switch',
+                    'KLAP Dimmer': 'klap-dimmer',
                 } as Record<string, KasaDeviceClass>
             )[choice] || 'camera';
         const name = settings.name?.toString() || (choice === 'Camera' ? 'Kasa Camera' : `Kasa ${choice}`);
@@ -1940,8 +2116,22 @@ class KasaPlugin
             await this.registerCamera(nativeId, name, room);
             return nativeId;
         }
+        if (kasaClass === 'klap-plug' || kasaClass === 'klap-switch' || kasaClass === 'klap-dimmer') {
+            await this.registerKlapDevice(nativeId, name, room, kasaClass);
+            return nativeId;
+        }
         await this.registerIotDevice(nativeId, name, room, kasaClass);
         return nativeId;
+    }
+
+    private async registerWithClass(nativeId: string, kasaClass: KasaDeviceClass, device: Device): Promise<void> {
+        this.pendingKasaClass.set(nativeId, kasaClass);
+        try {
+            await deviceManager.onDeviceDiscovered(device);
+            deviceManager.getDeviceStorage(nativeId).setItem('kasaClass', kasaClass);
+        } finally {
+            this.pendingKasaClass.delete(nativeId);
+        }
     }
 
     // Register a non-camera Kasa device (plug, switch, dimmer, bulb) with the appropriate
@@ -1951,10 +2141,10 @@ class KasaPlugin
         nativeId: string,
         name: string,
         room: string | undefined,
-        kasaClass: Exclude<KasaDeviceClass, 'camera'>,
+        kasaClass: KasaLegacyIotClass,
     ): Promise<void> {
         const shape = iotDeviceShape(kasaClass);
-        await deviceManager.onDeviceDiscovered({
+        await this.registerWithClass(nativeId, shape.kasaClass, {
             nativeId,
             name,
             type: shape.type,
@@ -1962,7 +2152,23 @@ class KasaPlugin
             info: { manufacturer: KASA_MANUFACTURER },
             room: room || undefined,
         });
-        deviceManager.getDeviceStorage(nativeId).setItem('kasaClass', shape.kasaClass);
+    }
+
+    private async registerKlapDevice(
+        nativeId: string,
+        name: string,
+        room: string | undefined,
+        kasaClass: KasaKlapClass,
+    ): Promise<void> {
+        const shape = klapDeviceShape(kasaClass);
+        await this.registerWithClass(nativeId, shape.kasaClass, {
+            nativeId,
+            name,
+            type: shape.type,
+            interfaces: shape.interfaces,
+            info: { manufacturer: KASA_MANUFACTURER },
+            room: room || undefined,
+        });
     }
 
     private async registerCamera(
@@ -1978,7 +2184,7 @@ class KasaPlugin
             version?: string;
         },
     ): Promise<void> {
-        await deviceManager.onDeviceDiscovered({
+        await this.registerWithClass(nativeId, 'camera', {
             nativeId,
             name,
             type: ScryptedDeviceType.Camera,
@@ -1995,7 +2201,6 @@ class KasaPlugin
             // Empty string would clear the room on re-discovery; pass undefined to leave alone.
             room: room || undefined,
         });
-        deviceManager.getDeviceStorage(nativeId).setItem('kasaClass', 'camera');
     }
 
     async discoverDevices(scan?: boolean): Promise<DiscoveredDevice[]> {
@@ -2025,12 +2230,15 @@ class KasaPlugin
             if (!cls) continue;
             out.push(this.buildDiscoveredDevice(device, cls, rooms, defaults));
         }
+        for (const { report } of this.discoveredKlapDevices.values()) {
+            out.push(this.buildDiscoveredKlapDevice(report, rooms, defaults));
+        }
         return out;
     }
 
     private buildDiscoveredDevice(
         device: KasaDiscoveredDevice,
-        cls: KasaDeviceClass,
+        cls: 'camera' | KasaLegacyIotClass,
         rooms: string[],
         defaults: { username: string; password: string },
     ): DiscoveredDevice {
@@ -2084,21 +2292,106 @@ class KasaPlugin
         };
     }
 
-    // Single-pass UDP discovery: broadcast + paced unicast sweep on the local /24, all on
-    // one socket. Fast (~2.5 s) because there's no TCP handshake step and no second pass.
+    private buildDiscoveredKlapDevice(
+        report: KlapProbeReport,
+        rooms: string[],
+        defaults: { username: string; password: string },
+    ): DiscoveredDevice {
+        const d = report.device;
+        const cls = classifyKlap(report);
+        const { type, interfaces } = klapDeviceShape(cls);
+        const isTpap = report.transport === 'tpap';
+        const model = d.deviceModel || d.modelName || report.deviceInfo?.model || 'Kasa Smart Device';
+        const fallbackName = report.deviceInfo?.nickname || model;
+        const matched = report.seedProbe?.matchedAuth;
+
+        const tags: string[] = [isTpap ? 'TPAP' : 'KLAP'];
+        if (report.children?.length) tags.push(`${report.children.length} outlets`);
+        if (matched?.isFactoryDefault) tags.push(isTpap ? 'default MAC auth' : 'default creds');
+        else if (matched) tags.push(matched.label);
+        else tags.push('credentials required');
+
+        const tpapMacDefault = isTpap && !!matched?.isFactoryDefault;
+        const username = tpapMacDefault
+            ? ''
+            : matched
+              ? matched.username
+              : isTpap
+                ? defaults.username
+                : defaults.username || KLAP_DEFAULT_USERNAME;
+        const password = tpapMacDefault ? '' : matched ? matched.password : defaults.password;
+
+        return {
+            nativeId: d.deviceId,
+            name: fallbackName,
+            description: `${model} @ ${d.address} (${tags.join(', ')})`,
+            type,
+            interfaces,
+            info: {
+                manufacturer: KASA_MANUFACTURER,
+                model,
+                mac: d.mac,
+                ip: d.address,
+                firmware: report.deviceInfo?.fwVer,
+                version: report.deviceInfo?.hwVer,
+            },
+            settings: [
+                { key: 'name', title: 'Name', value: fallbackName },
+                {
+                    key: 'room',
+                    title: 'Room',
+                    placeholder: 'Optional, e.g. Living Room',
+                    choices: rooms,
+                    combobox: true,
+                },
+                {
+                    key: 'username',
+                    title: 'Username (Kasa Email)',
+                    placeholder: tpapMacDefault ? 'Not required (MAC-derived default auth)' : KLAP_DEFAULT_USERNAME,
+                    value: username,
+                },
+                {
+                    key: 'password',
+                    title: 'Password',
+                    type: 'password',
+                    placeholder: tpapMacDefault ? 'Not required (MAC-derived default auth)' : undefined,
+                    value: password,
+                },
+            ],
+        };
+    }
+
+    // Single-pass UDP discovery: run legacy UDP/9999 and Matter-era UDP/20002 (KLAP) sweeps in
+    // parallel (~2.5 s total), then probe KLAP responders for credentials and device info.
     private async runScan(): Promise<void> {
         try {
-            const udpResults = await discoverKasa(2500, this.console).catch(e => {
-                this.console.error('kasa udp discovery failed', e);
-                return [] as KasaDiscoveredDevice[];
-            });
+            const [udpResults, klapResults] = await Promise.all([
+                discoverKasa(2500, this.console).catch(e => {
+                    this.console.error('kasa udp discovery failed', e);
+                    return [] as KasaDiscoveredDevice[];
+                }),
+                discoverKlapDevices(2500, this.console).catch(e => {
+                    this.console.error('kasa klap discovery failed', e);
+                    return [] as KlapDiscoveredDevice[];
+                }),
+            ]);
 
             const skipped: string[] = [];
             const classCounts: Record<string, number> = {};
             let alreadyAdopted = 0;
             const existingNativeIds = new Set(deviceManager.getNativeIds());
+            const existingMacs = new Set<string>();
+            for (const nativeId of existingNativeIds) {
+                if (!nativeId || isPluginChildNativeId(nativeId)) continue;
+                const macKey = normalizeMac(deviceManager.getDeviceState(nativeId)?.info?.mac);
+                if (macKey) existingMacs.add(macKey);
+            }
+
+            const legacyMacs = new Set<string>();
             for (const d of udpResults) {
-                if (existingNativeIds.has(d.deviceId)) {
+                const macKey = normalizeMac(d.mac);
+                if (macKey) legacyMacs.add(macKey);
+                if (existingNativeIds.has(d.deviceId) || (macKey && existingMacs.has(macKey))) {
                     alreadyAdopted++;
                     continue;
                 }
@@ -2118,22 +2411,96 @@ class KasaPlugin
                 `kasa discovery: ${udpResults.length} responder(s), ${summary}` +
                     (skipped.length ? `, unsupported: ${skipped.join(', ')}` : ''),
             );
+
+            await this.probeDiscoveredKlap(klapResults, existingNativeIds, existingMacs, legacyMacs);
             void this.onDeviceEvent(ScryptedInterface.DeviceDiscovery, undefined);
         } catch (e) {
             this.console.error('kasa discovery failed', e);
         }
     }
 
+    private async probeDiscoveredKlap(
+        klapResults: KlapDiscoveredDevice[],
+        existingNativeIds: Set<ScryptedNativeId>,
+        existingMacs: Set<string>,
+        legacyMacs: Set<string>,
+    ): Promise<void> {
+        if (!klapResults.length) {
+            this.lastKlapReports = [];
+            this.console.log('kasa klap discovery: 0 responder(s) on UDP 20002');
+            return;
+        }
+
+        const extraCandidates: KlapCredentialCandidate[] = [];
+        const defaults = this.getDefaultCredentials();
+        if (defaults.username && defaults.password) {
+            extraCandidates.push({
+                label: 'saved Kasa account',
+                username: defaults.username,
+                password: defaults.password,
+            });
+            const lowerUser = defaults.username.toLowerCase();
+            if (lowerUser !== defaults.username) {
+                extraCandidates.push({
+                    label: 'saved Kasa account (lowercase)',
+                    username: lowerUser,
+                    password: defaults.password,
+                });
+            }
+        }
+
+        const reports = await probeKlapDevices(klapResults, extraCandidates);
+        reports.sort((a, b) => a.device.address.localeCompare(b.device.address, undefined, { numeric: true }));
+        this.lastKlapReports = reports;
+
+        let klapNew = 0;
+        let tpapNew = 0;
+        let alreadyAdopted = 0;
+        let unsupported = 0;
+        for (const report of reports) {
+            const d = report.device;
+            if (!d.isKlap && !d.isTpap) {
+                unsupported++;
+                continue;
+            }
+            const macKey = normalizeMac(d.mac);
+            if (existingNativeIds.has(d.deviceId) || (macKey && existingMacs.has(macKey))) {
+                alreadyAdopted++;
+                continue;
+            }
+            // If a dual-protocol device also answered legacy UDP/9999 in this scan, keep only
+            // the legacy entry so it doesn't appear twice in Discover Devices.
+            if (macKey && legacyMacs.has(macKey)) continue;
+            this.upsertDiscoveredKlap(d.deviceId, report);
+            if (d.isTpap) tpapNew++;
+            else klapNew++;
+        }
+
+        const defaultAcceptedCount = reports.filter(r => r.seedProbe?.defaultCredsAccepted).length;
+        this.console.log(
+            `kasa udp/20002 discovery: ${reports.length} responder(s), ` +
+                `${klapNew} new KLAP, ${tpapNew} new TPAP, ${alreadyAdopted} already adopted` +
+                (unsupported ? `, ${unsupported} unsupported` : '') +
+                `, ${defaultAcceptedCount} using default auth`,
+        );
+        for (const report of reports) {
+            this.console.log(formatKlapProbeLog(report));
+        }
+    }
+
     // In typical home setups, every Kasa camera shares the same TP-Link account, so reuse
-    // the credentials from any already-configured camera as defaults for newly discovered
-    // ones. The user can still override per-camera in the adoption form.
+    // the credentials from any already-configured device as defaults. Skip factory default
+    // KLAP credentials (test@tp-link.net) so adopting an unbound KLAP switch never prefills
+    // a newly discovered camera with factory test creds.
     private getDefaultCredentials(): { username: string; password: string } {
         for (const nativeId of deviceManager.getNativeIds()) {
-            if (!nativeId) continue;
+            if (!nativeId || isPluginChildNativeId(nativeId)) continue;
             const storage = deviceManager.getDeviceStorage(nativeId);
             const username = storage?.getItem('username');
             const password = storage?.getItem('password');
-            if (username && password) return { username, password };
+            if (username && password && username.toLowerCase() !== KLAP_DEFAULT_USERNAME) {
+                return { username, password };
+            }
         }
         return { username: '', password: '' };
     }
@@ -2148,12 +2515,29 @@ class KasaPlugin
         this.discoveredDevices.set(deviceId, { device, timeout });
     }
 
+    private upsertDiscoveredKlap(deviceId: string, report: KlapProbeReport) {
+        const existing = this.discoveredKlapDevices.get(deviceId);
+        if (existing) clearTimeout(existing.timeout);
+        const timeout = setTimeout(() => this.discoveredKlapDevices.delete(deviceId), 5 * 60 * 1000);
+        timeout.unref?.();
+        this.discoveredKlapDevices.set(deviceId, { report, timeout });
+    }
+
     async adoptDevice(adopt: AdoptDevice): Promise<string> {
         // ScryptedNativeId is `string | undefined`; the AdoptDevice flow always passes
         // a real id (it came from a DiscoveredDevice we ourselves emitted), but TS6
         // tightened the inference and won't narrow it for us.
         const nativeId = adopt.nativeId;
         if (!nativeId) throw new Error('adoptDevice called without a nativeId');
+
+        const klapEntry = this.discoveredKlapDevices.get(nativeId);
+        if (klapEntry) {
+            const id = await this.adoptKlapDevice(adopt, nativeId, klapEntry.report);
+            clearTimeout(klapEntry.timeout);
+            this.discoveredKlapDevices.delete(nativeId);
+            void this.onDeviceEvent(ScryptedInterface.DeviceDiscovery, undefined);
+            return id;
+        }
 
         const entry = this.discoveredDevices.get(nativeId);
         if (!entry) throw new Error('kasa device not found in discovered set; rescan and try again');
@@ -2173,6 +2557,47 @@ class KasaPlugin
         this.discoveredDevices.delete(nativeId);
         void this.onDeviceEvent(ScryptedInterface.DeviceDiscovery, undefined);
         return id;
+    }
+
+    private async adoptKlapDevice(adopt: AdoptDevice, nativeId: string, report: KlapProbeReport): Promise<string> {
+        const d = report.device;
+        const cls = classifyKlap(report);
+        const shape = klapDeviceShape(cls);
+        const model = d.deviceModel || d.modelName || report.deviceInfo?.model || undefined;
+        const name = adopt.settings.name?.toString() || report.deviceInfo?.nickname || model || 'Kasa KLAP Device';
+        const room = adopt.settings.room?.toString() || undefined;
+
+        await this.registerWithClass(nativeId, shape.kasaClass, {
+            nativeId,
+            name,
+            type: shape.type,
+            interfaces: shape.interfaces,
+            room,
+            info: {
+                manufacturer: KASA_MANUFACTURER,
+                model,
+                mac: d.mac || undefined,
+                ip: d.address,
+                serialNumber: d.deviceId,
+                firmware: report.deviceInfo?.fwVer || undefined,
+                version: report.deviceInfo?.hwVer || undefined,
+            },
+        });
+
+        const dev = (await this.getDevice(nativeId)) as KasaKlapPlug | KasaKlapSwitch | KasaKlapDimmer;
+        const isTpap = report.transport === 'tpap';
+        dev.storageSettings.values.ip = d.address;
+        dev.storageSettings.values.port = d.encryptScheme?.httpPort || KLAP_DEFAULT_HTTP_PORT;
+        dev.storageSettings.values.transport = isTpap ? 'TPAP' : 'KLAP';
+        const matched = report.seedProbe?.matchedAuth;
+        const username =
+            adopt.settings.username?.toString() ?? matched?.username ?? (isTpap ? '' : KLAP_DEFAULT_USERNAME);
+        const password = adopt.settings.password?.toString() ?? matched?.password ?? '';
+        dev.storageSettings.values.username = username;
+        dev.storageSettings.values.password = password;
+
+        await dev.refreshState().catch(e => this.console.warn('post-adopt smart refreshState failed', e));
+        return dev.id;
     }
 
     private async adoptCamera(
@@ -2209,12 +2634,12 @@ class KasaPlugin
         adopt: AdoptDevice,
         nativeId: string,
         device: KasaDiscoveredDevice,
-        cls: Exclude<KasaDeviceClass, 'camera'>,
+        cls: KasaLegacyIotClass,
         name: string,
         room?: string,
     ): Promise<string> {
         const shape = iotDeviceShape(cls, device);
-        await deviceManager.onDeviceDiscovered({
+        await this.registerWithClass(nativeId, shape.kasaClass, {
             nativeId,
             name,
             type: shape.type,
@@ -2230,11 +2655,6 @@ class KasaPlugin
                 version: sysinfoHwVer(device),
             },
         });
-
-        // Persist the class marker so getDevice routes to the right implementation —
-        // multiple device classes share the same Scrypted device type (true bulbs and
-        // dimmers both register as Light).
-        deviceManager.getDeviceStorage(nativeId).setItem('kasaClass', shape.kasaClass);
 
         const dev = await this.getDevice(nativeId);
         dev.storageSettings.values.ip = device.address;
@@ -2267,9 +2687,18 @@ class KasaPlugin
 
     private instantiateDevice(
         nativeId: string,
-    ): KasaCamera | KasaPlug | KasaSwitch | KasaDimmer | KasaBulb | undefined {
+    ):
+        | KasaCamera
+        | KasaPlug
+        | KasaSwitch
+        | KasaDimmer
+        | KasaBulb
+        | KasaKlapPlug
+        | KasaKlapSwitch
+        | KasaKlapDimmer
+        | undefined {
         const storage = deviceManager.getDeviceStorage(nativeId);
-        const kasaClass = storage?.getItem('kasaClass');
+        const kasaClass = this.pendingKasaClass.get(nativeId) ?? storage?.getItem('kasaClass');
         switch (kasaClass) {
             case 'camera':
                 return new KasaCamera(nativeId);
@@ -2281,6 +2710,12 @@ class KasaPlugin
                 return new KasaSwitch(nativeId);
             case 'plug':
                 return new KasaPlug(nativeId);
+            case 'klap-plug':
+                return new KasaKlapPlug(nativeId);
+            case 'klap-switch':
+                return new KasaKlapSwitch(nativeId);
+            case 'klap-dimmer':
+                return new KasaKlapDimmer(nativeId);
         }
         // Legacy fallback for devices adopted before kasaClass added 'dimmer'. Older
         // adoptions stored a `dimmer=true` flag on the device's KasaPlug/KasaSwitch

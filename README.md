@@ -4,8 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Adds support for the TP-Link Kasa device family to [Scrypted](https://www.scrypted.app): cameras, plugs/outlets,
-switches/dimmers, and bulbs. Discovery is unified — one UDP/9999 sweep finds everything
-and the plugin routes each device to the right Scrypted interfaces.
+switches/dimmers, and bulbs — including Matter-era KLAP and TPAP models (KS205, KS225,
+EP40M). Discovery is unified — UDP/9999 and UDP/20002 sweeps run together and the plugin
+routes each device to the right Scrypted interfaces.
 
 ## Installation
 
@@ -87,18 +88,39 @@ usage. The Readme tab also lists daily usage for the last 30 days and monthly us
 last 12 months, read from the totals the plug keeps itself, so no history is stored in
 Scrypted.
 
-Multi-outlet plug strips (HS300, KP303) aren't modeled yet — discovery skips them.
+Multi-outlet legacy plug strips (HS300, KP303) aren't modeled yet — discovery skips them.
 
-If a device stops answering after a firmware update (seen on KP115 firmware 1.1.1), turn on
-**Third-party Compatibility** in the Kasa app (**Me** → **Settings**) to reopen TCP/UDP 9999.
-Matter-capable switches and plugs (KS205, KS225, EP40M) are a different case: their firmware has
-no 9999 interface at all, so they can't be discovered or driven this way. They do run a local
-HTTP server with a KLAP login handshake, documented in
-[docs/PROTOCOL.md](docs/PROTOCOL.md#matter-era-switches-and-plugs-klap). Its credential is the
-TP-Link account the device is bound to, and the firmware has no way to set or reset it from the
-network.
+If a legacy device stops answering after a firmware update (seen on KP115 firmware 1.1.1),
+turn on **Third-party Compatibility** in the Kasa app (**Me** → **Settings**) to reopen
+TCP/UDP 9999.
 
-[docs/PROTOCOL.md](docs/PROTOCOL.md) documents every endpoint the plugin uses, in enough
+## Matter-era Switches & Plugs (KLAP & TPAP)
+
+Matter-capable switches, dimmers, and plugs (such as KS205, KS225, and EP40M) have no
+TCP/UDP 9999 interface; instead they advertise over UDP/20002 (TDP v2) and speak TP-Link's
+local HTTP SMART protocol over either **KLAP v2** or **TPAP** (SPAKE2+ / AES-128-CCM on
+newer firmware):
+
+- **`KasaKlapPlug`** — single-outlet and multi-outlet plugs (e.g. EP40M, which automatically
+  publishes its child outlets as individual `Outlet` devices).
+- **`KasaKlapSwitch`** — wall switches (e.g. KS205). `OnOff`, `ScryptedDeviceType.Switch`.
+- **`KasaKlapDimmer`** — dimmer switches (e.g. KS225). `OnOff` + `Brightness`,
+  `ScryptedDeviceType.Light`.
+
+All three expose a **Status LED** toggle in Settings, poll every 30 s for external changes,
+and update their reported firmware version automatically after OTA updates. If a firmware
+update switches a device between KLAP and TPAP (for example, KS205 or EP40M upgrading to
+firmware 1.4.0+), the plugin detects the change on the next poll or command — as well as
+during **Refresh devices** — and switches transport automatically.
+
+- **Matter-only / factory-unbound units** authenticate automatically using TP-Link's built-in
+  default credentials (KLAP `test@tp-link.net` / `test`, or TPAP MAC-derived default
+  passcode), so no Kasa cloud account is required.
+- **Kasa cloud-bound units** authenticate using your Kasa account email and password.
+
+[docs/PROTOCOL.md](docs/PROTOCOL.md) documents every endpoint the plugin uses — including
+[KLAP](docs/PROTOCOL.md#matter-era-switches-and-plugs-klap) and
+[TPAP](docs/PROTOCOL.md#tpap-spake2--aes-128-ccm-on-newer-firmware) — in enough
 detail to write a driver in another language.
 
 Tested camera models: KD110, KC200, KC401, KC420WS, EC71.
@@ -116,18 +138,21 @@ Tested camera models: KD110, KC200, KC401, KC420WS, EC71.
    - **Name** — pre-filled with the device's alias or model; edit to taste.
    - **Room** — optional, picked from a dropdown of rooms already in use by other
      Scrypted devices, or type a new one.
-   - **Username** / **Password** *(cameras only)* — your Kasa account email and password.
-     After the first camera is configured these are pre-populated from any other Kasa
+   - **Username** / **Password** *(cameras, and cloud-bound KLAP/TPAP devices)* — your Kasa
+     account email and password. For Matter-only/unbound KLAP and TPAP devices, discovery
+     verifies the built-in default credentials and pre-fills them automatically. After the
+     first camera is configured, camera credentials are pre-populated from any other Kasa
      camera in Scrypted.
 
 Adopted devices get their IP, port, name, model, MAC, serial number, and hardware
 version populated automatically (HomeKit shows the hardware version as Hardware
 Revision). The manufacturer is reported as `TP-Link Kasa`.
 
-Discovery sends a single UDP/9999 burst on each connected /24:
+Discovery sweeps each connected /24 over both UDP/9999 (legacy IOT & cameras) and
+UDP/20002 (TDP v2 for Matter-era KLAP/TPAP devices):
 
-- A **broadcast** of the IOT.SMARTHOME `get_sysinfo` query.
-- A **paced unicast** of the same query at every IP on the subnet (~3 ms between sends).
+- A **broadcast** probe on each port.
+- A **paced unicast** probe at every IP on the subnet (~3 ms between sends).
   Some devices (e.g. KC420WS cameras) drop broadcast probes but still answer when the
   packet is addressed directly. Pacing keeps the kernel/network from coalescing or
   dropping the burst.
@@ -139,13 +164,15 @@ setup below.
 
 1. Install the plugin.
 2. Use **Add Device** to create a new device. The Add form takes:
-   - **Type** — Camera, Plug, Switch, Dimmer, or Bulb.
+   - **Type** — Camera, Plug, Switch, Dimmer, Bulb, KLAP Plug, KLAP Switch, or KLAP Dimmer.
    - **Name** — required.
    - **Room** — optional, with the same dropdown of existing rooms as the discovery flow.
 3. After creation, open the device's settings and fill in:
    - **IP Address** of the device on your LAN
-   - **Port** (default 19443 for cameras, 9999 for everything else)
-   - For cameras: **Username** + **Password** (your Kasa account email + password)
+   - **Port** (default 19443 for cameras, 80 for KLAP/TPAP devices, 9999 for legacy IOT)
+   - For cameras and cloud-bound KLAP/TPAP devices: **Username** + **Password** (your Kasa
+     account email + password); for KLAP/TPAP devices you can also select **Transport**
+     (`KLAP` or `TPAP`, auto-switches if firmware changes)
 
 ## How it works
 
