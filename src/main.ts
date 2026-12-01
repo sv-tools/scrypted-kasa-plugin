@@ -1793,6 +1793,7 @@ class KasaPlugin
             firmware?: string;
             version?: string;
             smartTransport?: 'KLAP' | 'TPAP';
+            klapVersion?: 'v1' | 'v2';
             httpPort?: number;
         }
 
@@ -1810,6 +1811,7 @@ class KasaPlugin
                           ...prev,
                           ...c,
                           smartTransport: c.smartTransport ?? prev.smartTransport,
+                          klapVersion: c.klapVersion ?? prev.klapVersion,
                           httpPort: c.httpPort ?? prev.httpPort,
                       }
                     : c;
@@ -1826,6 +1828,7 @@ class KasaPlugin
                     model: r.deviceModel || r.modelName,
                     mac: r.mac,
                     smartTransport: r.isTpap ? 'TPAP' : r.isKlap ? 'KLAP' : undefined,
+                    klapVersion: r.isKlap ? (r.encryptScheme?.lv === 1 ? 'v1' : 'v2') : undefined,
                     httpPort: r.encryptScheme?.httpPort,
                 },
                 false,
@@ -1909,6 +1912,9 @@ class KasaPlugin
             const transportChanged = isSmartDevice && !!fresh.smartTransport && fresh.smartTransport !== prevTransport;
             if (transportChanged && fresh.smartTransport) {
                 storage?.setItem('transport', fresh.smartTransport);
+                if (fresh.smartTransport === 'KLAP' && fresh.klapVersion) {
+                    storage?.setItem('klapVersion', fresh.klapVersion);
+                }
                 this.console.log(
                     `refresh: ${state.name || nativeId} protocol changed ${prevTransport} -> ${fresh.smartTransport}`,
                 );
@@ -2248,13 +2254,27 @@ class KasaPlugin
         const defaults = this.getDefaultCredentials();
         const rooms = getKnownRooms();
         const out: DiscoveredDevice[] = [];
+        const listedLegacyIds = new Set<string>();
+        const listedLegacyMacs = new Set<string>();
         for (const { device } of this.discoveredDevices.values()) {
             const cls = classifyKasa(device);
             if (!cls) continue;
+            listedLegacyIds.add(device.deviceId);
+            const macKey = normalizeMac(device.mac);
+            if (macKey) listedLegacyMacs.add(macKey);
             out.push(this.buildDiscoveredDevice(device, cls, rooms, defaults));
         }
-        for (const { report } of this.discoveredKlapDevices.values()) {
-            out.push(this.buildDiscoveredKlapDevice(report, rooms, defaults));
+        // Evict any cached KLAP/TPAP entries that now also appear in the legacy UDP/9999 cache
+        // (e.g. a KS230 that answered only UDP/20002 in an earlier scan) so Discover never lists
+        // duplicates and adoptDevice() routes to the legacy entry cleanly.
+        for (const [deviceId, entry] of [...this.discoveredKlapDevices.entries()]) {
+            const macKey = normalizeMac(entry.report.device.mac);
+            if (listedLegacyIds.has(deviceId) || (macKey && listedLegacyMacs.has(macKey))) {
+                clearTimeout(entry.timeout);
+                this.discoveredKlapDevices.delete(deviceId);
+                continue;
+            }
+            out.push(this.buildDiscoveredKlapDevice(entry.report, rooms, defaults));
         }
         return out;
     }
@@ -2661,6 +2681,15 @@ class KasaPlugin
         dev.storageSettings.values.port = d.encryptScheme?.httpPort || KLAP_DEFAULT_HTTP_PORT;
         dev.storageSettings.values.transport = isTpap ? 'TPAP' : 'KLAP';
         const matched = report.seedProbe?.matchedAuth;
+        if (!isTpap) {
+            const klapVersion =
+                matched?.version === 'v1' || matched?.version === 'v2'
+                    ? matched.version
+                    : d.encryptScheme?.lv === 1
+                      ? 'v1'
+                      : 'v2';
+            dev.storage.setItem('klapVersion', klapVersion);
+        }
         const username =
             adopt.settings.username?.toString() ?? matched?.username ?? (isTpap ? '' : KLAP_DEFAULT_USERNAME);
         const password = adopt.settings.password?.toString() ?? matched?.password ?? '';

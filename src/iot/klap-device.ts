@@ -142,13 +142,14 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
             username = rawUser;
             password = rawPass;
         }
-        const key = JSON.stringify([ip, port, transport, username, password]);
+        const klapVersion = this.storage.getItem('klapVersion') === 'v1' ? 'v1' : 'v2';
+        const key = JSON.stringify([ip, port, transport, klapVersion, username, password]);
         if (this.cachedClient && this.cachedClient.key === key) return this.cachedClient.client;
         this.cachedClient?.client.destroy();
         const client: SmartDeviceClient =
             transport === 'TPAP'
                 ? new TpapClient({ host: ip, port, username, password })
-                : new KlapClient({ host: ip, port, username, password });
+                : new KlapClient({ host: ip, port, username, password, version: klapVersion });
         this.cachedClient = { client, key };
         return client;
     }
@@ -277,9 +278,12 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
         if (this.released || !res?.ok || !res.hasSessionCookie || !res.matchedAuth) return false;
 
         this.storageSettings.values.transport = 'KLAP';
-        if (res.matchedAuth.isFactoryDefault && !user && !pass) {
-            this.storageSettings.values.username = KLAP_DEFAULT_USERNAME;
-            this.storageSettings.values.password = KLAP_DEFAULT_PASSWORD;
+        this.storage.setItem('klapVersion', res.matchedAuth.version === 'v1' ? 'v1' : 'v2');
+        // Persist the credentials that handshake1 actually verified (e.g. factory defaults even
+        // if stale account fields were stored on an unbound TPAP device).
+        if (res.matchedAuth.username !== user || res.matchedAuth.password !== pass) {
+            this.storageSettings.values.username = res.matchedAuth.username;
+            this.storageSettings.values.password = res.matchedAuth.password;
         }
         this.resetClient();
         this.console.log('detected protocol change TPAP -> KLAP; switched');
@@ -380,15 +384,23 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
         if (this.released) return;
 
         // Probe get_led_info once (and keep polling it only if the device supports it).
+        // getLedInfo() already converts unsupported-method KlapProtocolError into undefined;
+        // transient transport errors throw and leave ledSupported unknown so the next poll retries.
         if (this.ledSupported !== false) {
-            const led = await client.getLedInfo().catch(() => undefined);
-            if (this.released) return;
-            if (led && (typeof led.ledStatus === 'boolean' || typeof led.ledRule === 'string')) {
-                this.ledSupported = true;
-                const enabled = typeof led.ledStatus === 'boolean' ? led.ledStatus : led.ledRule !== 'never';
-                this.ledEnabled = enabled;
-            } else if (this.ledSupported === undefined) {
-                this.ledSupported = false;
+            try {
+                const led = await client.getLedInfo();
+                if (this.released) return;
+                if (led && (typeof led.ledRule === 'string' || typeof led.ledStatus === 'boolean')) {
+                    this.ledSupported = true;
+                    // Prefer led_rule (the policy written by setLedEnabled) over led_status,
+                    // which reflects instantaneous illumination and can be false while led_rule
+                    // is 'always' on models like KS225.
+                    this.ledEnabled = typeof led.ledRule === 'string' ? led.ledRule !== 'never' : !!led.ledStatus;
+                } else if (this.ledSupported === undefined) {
+                    this.ledSupported = false;
+                }
+            } catch {
+                // Transient transport error; keep ledSupported unchanged so a later poll retries.
             }
         }
     }
@@ -540,7 +552,14 @@ export class KasaKlapPlug extends KasaKlapDevice implements DeviceProvider {
             this.hasChildren === true || (this.hasChildren === undefined && (info.childNum ?? 1) > 0);
         if (!shouldCheckChildren) return;
 
-        const children = await client.getChildDeviceList().catch(() => [] as KlapChildDeviceInfo[]);
+        // getChildDeviceList() already translates unsupported-method KlapProtocolError into [];
+        // transient transport errors throw so we return without caching hasChildren = false.
+        let children: KlapChildDeviceInfo[];
+        try {
+            children = await client.getChildDeviceList();
+        } catch {
+            return;
+        }
         if (this.released) return;
         if (!children.length) {
             if (this.hasChildren === undefined) this.hasChildren = false;
@@ -566,8 +585,13 @@ export class KasaKlapPlug extends KasaKlapDevice implements DeviceProvider {
                 });
                 if (this.released) return;
                 deviceManager.getDeviceStorage(nativeId)?.setItem('klapChildDeviceId', c.deviceId);
-                child = new KasaKlapOutletChild(this, c.deviceId, nativeId);
-                this.childOutlets.set(nativeId, child);
+                // onDeviceDiscovered() may invoke getDevice() synchronously and populate
+                // childOutlets — reuse that instance instead of replacing it.
+                child = this.childOutlets.get(nativeId);
+                if (!child) {
+                    child = new KasaKlapOutletChild(this, c.deviceId, nativeId);
+                    this.childOutlets.set(nativeId, child);
+                }
             }
             child.syncOn(c.deviceOn);
         }

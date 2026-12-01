@@ -770,7 +770,7 @@ export class KlapClient implements SmartDeviceClient {
     }
 
     async setChildDeviceInfo(childDeviceId: string, params: Record<string, any>): Promise<void> {
-        await this.request({
+        const resp = await this.request({
             method: 'control_child',
             params: {
                 device_id: childDeviceId,
@@ -780,6 +780,10 @@ export class KlapClient implements SmartDeviceClient {
                 },
             },
         });
+        const innerCode = resp?.result?.responseData?.error_code;
+        if (typeof innerCode === 'number' && innerCode !== 0) {
+            throw new KlapProtocolError(innerCode);
+        }
     }
 }
 

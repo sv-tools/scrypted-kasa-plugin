@@ -637,20 +637,27 @@ export class TpapClient implements SmartDeviceClient {
             this.session = undefined;
             throw new Error(`TPAP /ds failed: HTTP ${res.statusCode}`);
         }
-        // Plaintext JSON reply on /ds indicates the device refused decryption (expired/dropped session).
+        // Plaintext JSON reply on /ds indicates the device refused decryption (expired/dropped
+        // session). An encrypted binary reply's leading 4-byte sequence number can also start
+        // with 0x7b ('{'), so only treat the body as a plaintext refusal when it parses as JSON
+        // containing a numeric error_code; otherwise proceed with AEAD decryption.
         if (res.body.length > 0 && res.body[0] === 0x7b) {
-            this.session = undefined;
             let code: number | undefined;
             try {
                 const parsed = JSON.parse(res.body.toString('utf8'));
-                if (typeof parsed?.error_code === 'number') code = parsed.error_code;
+                if (parsed && typeof parsed === 'object' && typeof parsed.error_code === 'number') {
+                    code = parsed.error_code;
+                }
             } catch {}
-            if (code !== undefined && SESSION_EXPIRED_CODES.has(code)) {
-                const err = new Error(`TPAP session expired (error_code=${code})`);
-                (err as any).tpapRetryable = true;
-                throw err;
+            if (code !== undefined) {
+                this.session = undefined;
+                if (SESSION_EXPIRED_CODES.has(code)) {
+                    const err = new Error(`TPAP session expired (error_code=${code})`);
+                    (err as any).tpapRetryable = true;
+                    throw err;
+                }
+                throw new KlapProtocolError(code, `TPAP /ds refused (error_code=${code})`);
             }
-            throw new KlapProtocolError(code ?? -1, `TPAP /ds refused (error_code=${code})`);
         }
 
         let decrypted: Buffer;
@@ -765,7 +772,7 @@ export class TpapClient implements SmartDeviceClient {
     }
 
     async setChildDeviceInfo(childDeviceId: string, params: Record<string, any>): Promise<void> {
-        await this.request({
+        const resp = await this.request({
             method: 'control_child',
             params: {
                 device_id: childDeviceId,
@@ -775,6 +782,10 @@ export class TpapClient implements SmartDeviceClient {
                 },
             },
         });
+        const innerCode = resp?.result?.responseData?.error_code;
+        if (typeof innerCode === 'number' && innerCode !== 0) {
+            throw new KlapProtocolError(innerCode);
+        }
     }
 }
 
