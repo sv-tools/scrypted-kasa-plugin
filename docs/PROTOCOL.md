@@ -674,8 +674,10 @@ These error codes are identical across the KC410S, KC420WS, and KD110.
 Newer Matter-capable switches and plugs—specifically KS205 (1.1.1), KS225 (1.1.1), and EP40M
 (1.1.0)—run on a Realtek Ameba-Z2 SoC and support Matter commissioning (for example, in Apple
 Home). Unlike earlier Kasa smart home devices, the legacy port 9999 interface is not compiled into
-their firmware at all (`get_sysinfo` does not exist anywhere in these images). By contrast, the
-older KS230V2 (1.0.11) still uses `get_sysinfo` and registers no HTTP routes.
+their firmware at all (`get_sysinfo` does not exist anywhere in these images). The KS230V2 is a
+transition case: 1.0.11 registers no HTTP routes and answers only `get_sysinfo`, while 1.1.3
+registers the same `/app/handshake1`, `/app/handshake2` and `/app/request` routes and advertises
+`KLAP` in its discovery reply.
 
 ### Discovery (port 20002)
 
@@ -697,9 +699,25 @@ Routes extracted from the callback table in each firmware image header:
 | ------------------------ | ------------------------------------------------------------------------- | ---------------------------------------- |
 | KS225 1.1.1              | `/`, `/app`, `/net`, `/app/handshake1`, `/app/handshake2`, `/app/request` | `KLAP`, `lv: 2`                          |
 | KS205 1.1.1              | same as KS225 1.1.1                                                       | `KLAP`, `lv: 2`                          |
-| EP40M 1.1.0              | `/net`, `/app/handshake1`, `/app/handshake2`, `/app/request`              | `KLAP`, `lv: 2`                          |
+| KS225 1.1.3, KS205 1.1.3 | same as above, plus `/flashlog`                                           | `KLAP`, `lv: 2`                          |
+| EP40M 1.1.0, EP40M 1.1.3 | `/`, `/app`, `/net`, `/app/handshake1`, `/app/handshake2`, `/app/request` | `KLAP`, `lv: 2`                          |
 | KS225 1.0.0, KS205 1.0.0 | `/`, `/app`, `/net` only                                                  | `mgt_encrypt_schm` block, no `KLAP` name |
 | KS230V2 1.0.11           | none                                                                      | none                                     |
+| KS230V2 1.1.3           | `/app/handshake1`, `/app/handshake2`, `/app/request`                      | `KLAP`, `new_klap` present               |
+
+`/flashlog` appears only in the 1.1.3 KS205/KS225 images. It is registered in the same handler
+table as the KLAP routes and the strings around it (`download_log`, `application/octet-stream`,
+`Content-Disposition`, `filename="log.txt"`) describe a file download, so it looks like a device-log
+endpoint. Whether it needs an established session is unverified.
+
+TP-Link does not publish firmware files; the images are delivered by the cloud OTA endpoint
+`/common/v1/getSecureIntlFwList`, which requires a `deviceId` and `deviceToken` for a bound device.
+The newest builds that can be retrieved from the vendor CDN are the 1.1.3 switch/plug images above.
+The vendor's release pages list KS205 1.4.0 (Build 260907), EP40M 1.4.0 (Build 260825) and KS230
+1.1.4 (Build 241223), but those objects are not publicly reachable. TP-Link's own advisory for
+[CVE-2026-76784](https://www.tp-link.com/us/support/faq/5267/) names the KLAP-introducing builds
+(KS225 1.1.1, KS205 1.1.1, EP40M 1.1.0) as the fix for the unprotected local protocol, which matches
+the pre-KLAP 1.0.0 images in the archive.
 
 ### KLAP handshake and requests
 
@@ -789,5 +807,7 @@ this plugin; because they do not answer port 9999 discovery, the plugin cannot r
   `libtpsocket.so` for camera endpoints and authentication, and the Ameba-Z2 images for the
   switch/plug route table and KLAP handshake (`reports/local-auth-server-side.md`,
   `scripts/route_table.py`, `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
+  `scripts/firmware_releases.py` and `scripts/firmware_index.py` record which vendor builds exist and
+  which ones the CDN still serves (`reports/firmware-releases.json`, `reports/firmware-index.json`).
 - Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`, `src/iot/`,
   `src/camera/api.ts`, `src/camera/intercom.ts`, `src/camera/linkie.ts`, `src/camera/http.ts`.
