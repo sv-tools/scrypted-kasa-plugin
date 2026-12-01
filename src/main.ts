@@ -2689,6 +2689,19 @@ class KasaPlugin
                       ? 'v1'
                       : 'v2';
             dev.storage.setItem('klapVersion', klapVersion);
+            if (
+                matched &&
+                !matched.username &&
+                !matched.password &&
+                !adopt.settings.username &&
+                !adopt.settings.password
+            ) {
+                dev.storage.setItem('klapEmptyAuth', '1');
+            } else {
+                dev.storage.removeItem('klapEmptyAuth');
+            }
+        } else {
+            dev.storage.removeItem('klapEmptyAuth');
         }
         const username =
             adopt.settings.username?.toString() ?? matched?.username ?? (isTpap ? '' : KLAP_DEFAULT_USERNAME);

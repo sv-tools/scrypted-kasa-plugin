@@ -122,6 +122,7 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
         const transport = this.storageSettings.values.transport === 'TPAP' ? 'TPAP' : 'KLAP';
         const rawUser = this.storageSettings.values.username || '';
         const rawPass = this.storageSettings.values.password || '';
+        const explicitEmptyAuth = this.storage.getItem('klapEmptyAuth') === '1';
         let username: string;
         let password: string;
         if (transport === 'TPAP') {
@@ -135,7 +136,7 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
                 username = rawUser;
                 password = rawPass;
             }
-        } else if (!rawUser && !rawPass) {
+        } else if (!rawUser && !rawPass && !explicitEmptyAuth) {
             username = KLAP_DEFAULT_USERNAME;
             password = KLAP_DEFAULT_PASSWORD;
         } else {
@@ -247,6 +248,7 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
                 const disc = await probe.discoverInfo();
                 if (this.released || !disc.pake.length) return false;
                 this.storageSettings.values.transport = 'TPAP';
+                this.storage.removeItem('klapEmptyAuth');
                 if (disc.port && disc.port !== port) this.storageSettings.values.port = disc.port;
                 // Unbound devices migrating from KLAP (test@tp-link.net/test) to TPAP pake:[0]
                 // switch to MAC-derived auth and no longer need the old default creds stored.
@@ -279,6 +281,11 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
 
         this.storageSettings.values.transport = 'KLAP';
         this.storage.setItem('klapVersion', res.matchedAuth.version === 'v1' ? 'v1' : 'v2');
+        if (!res.matchedAuth.username && !res.matchedAuth.password) {
+            this.storage.setItem('klapEmptyAuth', '1');
+        } else {
+            this.storage.removeItem('klapEmptyAuth');
+        }
         // Persist the credentials that handshake1 actually verified (e.g. factory defaults even
         // if stale account fields were stored on an unbound TPAP device).
         if (res.matchedAuth.username !== user || res.matchedAuth.password !== pass) {
@@ -316,6 +323,9 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
         await this.storageSettings.putSetting(key, value);
         // Drop any cached session immediately if connection, protocol, or credential settings changed.
         if (key === 'ip' || key === 'port' || key === 'transport' || key === 'username' || key === 'password') {
+            if (key === 'username' || key === 'password' || key === 'transport') {
+                this.storage.removeItem('klapEmptyAuth');
+            }
             this.lastFailoverAt = 0;
             this.resetClient();
             this.refreshState().catch(() => {});
