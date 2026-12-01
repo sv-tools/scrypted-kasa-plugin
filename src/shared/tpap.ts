@@ -102,13 +102,20 @@ function bigIntToBuf32(n: bigint): Buffer {
 
 function decodePoint(sec1: Buffer): readonly [bigint, bigint] {
     if (sec1[0] === 0x04 && sec1.length === 65) {
-        return [bufToBigInt(sec1.subarray(1, 33)), bufToBigInt(sec1.subarray(33, 65))];
+        const x = bufToBigInt(sec1.subarray(1, 33));
+        const y = bufToBigInt(sec1.subarray(33, 65));
+        if (x >= P || y >= P || mod(y * y) !== mod(x * x * x + A * x + B)) {
+            throw new Error('Invalid P-256 point: not on curve');
+        }
+        return [x, y];
     }
     if ((sec1[0] === 0x02 || sec1[0] === 0x03) && sec1.length === 33) {
         const x = bufToBigInt(sec1.subarray(1, 33));
+        if (x >= P) throw new Error('Invalid P-256 point: x out of range');
         const rhs = mod(x * x * x + A * x + B);
         // P === 3 (mod 4), so sqrt(rhs) = rhs^((P + 1) / 4) mod P.
         let y = modPow(rhs, (P + 1n) / 4n);
+        if (mod(y * y) !== rhs) throw new Error('Invalid P-256 point: not on curve');
         if (((y & 1n) === 1n) !== (sec1[0] === 0x03)) y = mod(-y);
         return [x, y];
     }
@@ -162,6 +169,9 @@ const CIPHER_LABELS: Record<
 
 // Error codes returned in plaintext JSON on /stok=.../ds when the session expired or was dropped.
 const SESSION_EXPIRED_CODES = new Set([9999, -40401, -40413, 1002, -2203]);
+// Error codes during SPAKE2+ handshake that indicate rejected credentials or device lockout
+// (as opposed to transient busy/reboot responses).
+const TPAP_CREDENTIAL_ERROR_CODES = new Set([-2203, -2204, -1501, 1111, -1005, 1100, 1003, -40412]);
 
 const DEFAULT_PASSCODE_SEED = Buffer.from('GqY5o136oa4i6VprTlMW2DpVXxmfW8', 'utf8');
 const DEFAULT_PASSCODE_SALT = Buffer.from('tp-kdf-salt-default-passcode', 'utf8');
@@ -274,6 +284,7 @@ export class TpapClient implements SmartDeviceClient {
     private readonly timeoutMs: number;
     private agent: http.Agent;
     private session?: TpapSession;
+    private authFailed?: KlapAuthError;
     private queue: Promise<unknown> = Promise.resolve();
 
     constructor(options: TpapClientOptions) {
@@ -404,6 +415,15 @@ export class TpapClient implements SmartDeviceClient {
                 ? 'shared_token'
                 : 'default_userpw';
 
+        // Validate required credentials before sending pake_register so a missing password
+        // never contacts the device or risks counting toward the 15-attempt PAKE lockout.
+        if (ptype === 'userpw' && (!this.username || !this.password)) {
+            throw new KlapAuthError('TPAP userpw requires Kasa account email and password');
+        }
+        if (ptype === 'shared_token' && !this.password) {
+            throw new KlapAuthError('TPAP shared_token requires password');
+        }
+
         const userRand = crypto.randomBytes(32);
         const loginUser = info.userHashType === 1 ? sha256HexUpper('admin') : md5Hex('admin');
 
@@ -420,18 +440,21 @@ export class TpapClient implements SmartDeviceClient {
             },
         });
         if (reg?.error_code) {
-            throw new KlapAuthError(`TPAP pake_register failed: error_code=${reg.error_code}`);
+            if (TPAP_CREDENTIAL_ERROR_CODES.has(reg.error_code)) {
+                throw new KlapAuthError(`TPAP pake_register failed: error_code=${reg.error_code}`);
+            }
+            throw new KlapProtocolError(reg.error_code, `TPAP pake_register failed: error_code=${reg.error_code}`);
         }
         const r = reg?.result || {};
         const iters = Number(r.iterations || 10000);
         if (iters <= 0 || iters > MAX_PBKDF2_ITERATIONS) {
-            throw new KlapAuthError(`TPAP pake_register returned invalid iterations (${iters})`);
+            throw new Error(`TPAP pake_register returned invalid iterations (${iters})`);
         }
         const rawCipher = String(r.encryption || 'aes_128_ccm')
             .toLowerCase()
             .replace(/-/g, '_');
         if (!(rawCipher in CIPHER_LABELS)) {
-            throw new KlapAuthError(`TPAP unsupported cipher: ${rawCipher}`);
+            throw new Error(`TPAP unsupported cipher: ${rawCipher}`);
         }
         const cipherId = rawCipher as TpapCipherId;
         const suite = Number(r.cipher_suites || 1);
@@ -444,7 +467,6 @@ export class TpapClient implements SmartDeviceClient {
         } else if (ptype === 'shared_token') {
             cred = md5Hex(this.password);
         } else {
-            if (!this.password) throw new KlapAuthError('TPAP userpw requires Kasa account password');
             cred = buildTpapCred(r.extra_crypt, this.username, this.password, info.mac);
         }
 
@@ -463,6 +485,7 @@ export class TpapClient implements SmartDeviceClient {
         const R = decodePoint(devShareBuf);
         const R_enc = encodePoint(R);
         const Rp = ptAdd(R, ptNeg(ptMul(w, PT_N)));
+        if (!Rp) throw new KlapAuthError('TPAP SPAKE2+ invalid peer share');
         const Z_enc = encodePoint(ptMul(x, Rp));
         const V_enc = encodePoint(ptMul(h, Rp));
 
@@ -482,9 +505,11 @@ export class TpapClient implements SmartDeviceClient {
         ]);
         const T = hash(trans);
 
-        const conf = Buffer.from(crypto.hkdfSync(hashAlg, T, Buffer.alloc(dlen), Buffer.from('ConfirmationKeys'), 64));
-        const KcA = conf.subarray(0, 32);
-        const KcB = conf.subarray(32, 64);
+        const conf = Buffer.from(
+            crypto.hkdfSync(hashAlg, T, Buffer.alloc(dlen), Buffer.from('ConfirmationKeys'), 2 * dlen),
+        );
+        const KcA = conf.subarray(0, dlen);
+        const KcB = conf.subarray(dlen, 2 * dlen);
         const shared = Buffer.from(crypto.hkdfSync(hashAlg, T, Buffer.alloc(dlen), Buffer.from('SharedKey'), dlen));
         const uConf = crypto.createHmac(hashAlg, KcA).update(R_enc).digest();
         const eConf = crypto.createHmac(hashAlg, KcB).update(L_enc).digest();
@@ -498,14 +523,18 @@ export class TpapClient implements SmartDeviceClient {
             },
         });
         if (share?.error_code) {
-            throw new KlapAuthError(`TPAP pake_share failed: error_code=${share.error_code}`);
+            if (TPAP_CREDENTIAL_ERROR_CODES.has(share.error_code)) {
+                throw new KlapAuthError(`TPAP pake_share failed: error_code=${share.error_code}`);
+            }
+            throw new KlapProtocolError(share.error_code, `TPAP pake_share failed: error_code=${share.error_code}`);
         }
         const s = share?.result || {};
-        if (String(s.dev_confirm || '').toLowerCase() !== eConf.toString('base64').toLowerCase()) {
+        const devConf = Buffer.from(String(s.dev_confirm || ''), 'base64');
+        if (devConf.length !== eConf.length || !crypto.timingSafeEqual(devConf, eConf)) {
             throw new KlapAuthError('TPAP SPAKE2+ dev_confirm mismatch');
         }
         const stok = String(s.sessionId || s.stok || '');
-        if (!stok) throw new KlapAuthError('TPAP pake_share missing session token');
+        if (!stok) throw new Error('TPAP pake_share missing session token');
 
         const labels = CIPHER_LABELS[cipherId];
         const key = Buffer.from(crypto.hkdfSync(hashAlg, shared, labels.keySalt, labels.keyInfo, labels.keyLen));
@@ -545,13 +574,18 @@ export class TpapClient implements SmartDeviceClient {
         return Buffer.concat([seqBuf, ct, tag]);
     }
 
-    private decryptAead(session: TpapSession, raw: Buffer): Buffer {
+    private decryptAead(session: TpapSession, expectedSeq: number, raw: Buffer): Buffer {
         if (raw.length < 4 + TAG_LEN) {
             const err = new Error(`TPAP response too short (${raw.length} bytes)`);
             (err as any).tpapRetryable = true;
             throw err;
         }
         const rseq = raw.readUInt32BE(0);
+        if (rseq !== expectedSeq) {
+            const err = new Error(`TPAP response sequence mismatch (expected ${expectedSeq}, got ${rseq})`);
+            (err as any).tpapRetryable = true;
+            throw err;
+        }
         const ct = raw.subarray(4, raw.length - TAG_LEN);
         const tag = raw.subarray(raw.length - TAG_LEN);
         const { nodeAlg } = CIPHER_LABELS[session.cipherId];
@@ -566,10 +600,33 @@ export class TpapClient implements SmartDeviceClient {
     }
 
     private async sendOnce(plaintext: Buffer): Promise<any> {
-        const session = this.session && Date.now() < this.session.expiresAt ? this.session : await this.handshake();
+        if (this.authFailed) throw this.authFailed;
+        let session: TpapSession;
+        if (this.session && Date.now() < this.session.expiresAt) {
+            session = this.session;
+        } else {
+            try {
+                session = await this.handshake();
+            } catch (e) {
+                // Latch credential failures on this client instance so any requests already
+                // queued behind it fail immediately instead of spending extra PAKE lockout attempts.
+                if (e instanceof KlapAuthError) this.authFailed = e;
+                throw e;
+            }
+        }
+        // Consume the sequence number before transmitting so a failed/timed-out request can
+        // never reuse the same AEAD (key, nonce) pair on a subsequent command.
         const seq = session.seq;
+        session.seq = (seq + 1) >>> 0;
         const body = this.encryptAead(session, seq, plaintext);
-        const res = await this.httpPost(`/stok=${session.stok}/ds`, body, true);
+
+        let res: { statusCode: number; body: Buffer };
+        try {
+            res = await this.httpPost(`/stok=${session.stok}/ds`, body, true);
+        } catch (e) {
+            this.session = undefined;
+            throw e;
+        }
         if (res.statusCode === 403) {
             this.session = undefined;
             const err = new Error('TPAP session expired (HTTP 403)');
@@ -577,17 +634,18 @@ export class TpapClient implements SmartDeviceClient {
             throw err;
         }
         if (res.statusCode !== 200) {
+            this.session = undefined;
             throw new Error(`TPAP /ds failed: HTTP ${res.statusCode}`);
         }
         // Plaintext JSON reply on /ds indicates the device refused decryption (expired/dropped session).
         if (res.body.length > 0 && res.body[0] === 0x7b) {
+            this.session = undefined;
             let code: number | undefined;
             try {
                 const parsed = JSON.parse(res.body.toString('utf8'));
                 if (typeof parsed?.error_code === 'number') code = parsed.error_code;
             } catch {}
             if (code !== undefined && SESSION_EXPIRED_CODES.has(code)) {
-                this.session = undefined;
                 const err = new Error(`TPAP session expired (error_code=${code})`);
                 (err as any).tpapRetryable = true;
                 throw err;
@@ -595,8 +653,14 @@ export class TpapClient implements SmartDeviceClient {
             throw new KlapProtocolError(code ?? -1, `TPAP /ds refused (error_code=${code})`);
         }
 
-        const decrypted = this.decryptAead(session, res.body);
-        session.seq = (seq + 1) >>> 0;
+        let decrypted: Buffer;
+        try {
+            decrypted = this.decryptAead(session, seq, res.body);
+        } catch (e) {
+            this.session = undefined;
+            (e as any).tpapRetryable = true;
+            throw e;
+        }
         const json = JSON.parse(decrypted.toString('utf8'));
         if (typeof json?.error_code === 'number' && json.error_code !== 0) {
             if (SESSION_EXPIRED_CODES.has(json.error_code)) {
@@ -626,7 +690,7 @@ export class TpapClient implements SmartDeviceClient {
             } catch (e) {
                 const code = (e as NodeJS.ErrnoException)?.code;
                 const retryable =
-                    !!(e as any)?.tpapRetryable || (hadSession && (code === 'ECONNRESET' || code === 'EPIPE'));
+                    hadSession && (!!(e as any)?.tpapRetryable || code === 'ECONNRESET' || code === 'EPIPE');
                 if (!retryable) throw e;
                 this.session = undefined;
                 return this.sendOnce(plaintext);
@@ -746,7 +810,9 @@ export async function probeTpapDevice(
         probeClient.destroy();
     }
 
-    // Pick a single auth credential to attempt: MAC-derived default (pake:[0]) or saved Kasa account (pake:[2]).
+    // Pick a single auth credential to attempt: MAC-derived default (pake:[0]) or a saved
+    // Kasa account whose MD5 matches the device's advertised owner hash (pake:[2]). Never
+    // blindly guess a saved account on pake:[2], since TPAP enforces a 15-attempt lockout.
     let matchedAuth: KlapMatchedAuth | undefined;
     let username = '';
     let password = '';
@@ -758,18 +824,19 @@ export async function probeTpapDevice(
             version: 'tpap',
             isFactoryDefault: true,
         };
-    } else if (disc.pake.includes(2) && extraCandidates.length) {
-        // Pick the candidate whose MD5 matched owner if available, otherwise the first saved account.
-        const best = extraCandidates.find(c => c.label === ownerMatches) || extraCandidates[0];
-        username = best.username;
-        password = best.password;
-        matchedAuth = {
-            label: best.label,
-            username,
-            password,
-            version: 'tpap',
-            isFactoryDefault: false,
-        };
+    } else if (disc.pake.includes(2) && ownerMatches) {
+        const best = extraCandidates.find(c => c.label === ownerMatches);
+        if (best) {
+            username = best.username;
+            password = best.password;
+            matchedAuth = {
+                label: best.label,
+                username,
+                password,
+                version: 'tpap',
+                isFactoryDefault: false,
+            };
+        }
     }
 
     if (!matchedAuth) {

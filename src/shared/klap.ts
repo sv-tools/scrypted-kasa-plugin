@@ -129,6 +129,8 @@ export interface KlapSeedProbeResult {
 export interface KlapProbeReport {
     device: KlapDiscoveredDevice;
     transport: 'klap' | 'tpap' | 'unknown';
+    alreadyAdopted?: boolean;
+    listedUnderLegacy?: boolean;
     tpapPake?: number[];
     ownerMatches?: string;
     seedProbe?: KlapSeedProbeResult;
@@ -1066,7 +1068,11 @@ export function formatKlapProbeLog(report: KlapProbeReport): string {
     if (report.ownerMatches) parts.push(`owner=${report.ownerMatches}`);
     else if (d.owner) parts.push(`owner=${d.owner.slice(0, 8)}...`);
 
-    if (report.transport === 'unknown') {
+    if (report.alreadyAdopted) {
+        parts.push('already adopted (probe skipped)');
+    } else if (report.listedUnderLegacy) {
+        parts.push('listed under UDP 9999 (probe skipped)');
+    } else if (report.transport === 'unknown') {
         parts.push('unsupported scheme (skipped)');
     } else {
         if (report.seedProbe) parts.push(`auth=[${formatKlapSeedSummary(report.seedProbe)}]`);

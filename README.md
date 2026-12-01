@@ -107,11 +107,12 @@ newer firmware):
 - **`KasaKlapDimmer`** — dimmer switches (e.g. KS225). `OnOff` + `Brightness`,
   `ScryptedDeviceType.Light`.
 
-All three expose a **Status LED** toggle in Settings, poll every 30 s for external changes,
-and update their reported firmware version automatically after OTA updates. If a firmware
-update switches a device between KLAP and TPAP (for example, KS205 or EP40M upgrading to
-firmware 1.4.0+), the plugin detects the change on the next poll or command — as well as
-during **Refresh devices** — and switches transport automatically.
+When supported by the device firmware, all three expose a **Status LED** toggle in
+Settings; all poll every 30 s for external changes and update their reported firmware
+version automatically after OTA updates. If a firmware update switches a device between
+KLAP and TPAP (for example, KS205 or EP40M upgrading to firmware 1.4.0+), the plugin
+detects the change on the next poll or command — as well as during **Refresh devices** —
+and switches transport automatically.
 
 - **Matter-only / factory-unbound units** authenticate automatically using TP-Link's built-in
   default credentials (KLAP `test@tp-link.net` / `test`, or TPAP MAC-derived default

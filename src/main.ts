@@ -227,7 +227,7 @@ function classifyKasa(d: KasaDiscoveredDevice): 'camera' | KasaLegacyIotClass | 
 function classifyKlap(report: KlapProbeReport): KasaKlapClass {
     const model = report.deviceInfo?.model || report.device.deviceModel || report.device.modelName || '';
     const deviceType = report.deviceInfo?.type || report.device.deviceType || '';
-    if (typeof report.deviceInfo?.brightness === 'number' || /^KS225/i.test(model)) return 'klap-dimmer';
+    if (typeof report.deviceInfo?.brightness === 'number' || /^KS(?:225|230)/i.test(model)) return 'klap-dimmer';
     if (/SWITCH/i.test(deviceType) || /^(?:KS205|HS2\d\d|KS2\d\d)/i.test(model)) return 'klap-switch';
     return 'klap-plug';
 }
@@ -1803,9 +1803,20 @@ class KasaPlugin
         const byDeviceId = new Map<string, RefreshCandidate>();
         const byMac = new Map<string, RefreshCandidate>();
         const register = (c: RefreshCandidate, overwrite: boolean) => {
-            if (overwrite || !byDeviceId.has(c.deviceId)) byDeviceId.set(c.deviceId, c);
             const k = normalizeMac(c.mac);
-            if (k && (overwrite || !byMac.has(k))) byMac.set(k, c);
+            const merge = (prev: RefreshCandidate | undefined): RefreshCandidate =>
+                prev
+                    ? {
+                          ...prev,
+                          ...c,
+                          smartTransport: c.smartTransport ?? prev.smartTransport,
+                          httpPort: c.httpPort ?? prev.httpPort,
+                      }
+                    : c;
+            const prev = byDeviceId.get(c.deviceId) ?? (k ? byMac.get(k) : undefined);
+            const merged = merge(prev);
+            if (overwrite || !byDeviceId.has(c.deviceId)) byDeviceId.set(c.deviceId, merged);
+            if (k && (overwrite || !byMac.has(k))) byMac.set(k, merged);
         };
         for (const r of klapResponses) {
             register(
@@ -1859,6 +1870,11 @@ class KasaPlugin
                 if (macKey) fresh = byMac.get(macKey);
             }
             if (!fresh) {
+                const dev = this.devices.get(nativeId);
+                if (dev instanceof KasaKlapDevice && dev.isAuthBlocked()) {
+                    dev.resetClient();
+                    dev.refreshState().catch(() => {});
+                }
                 missing.push(state.name || nativeId);
                 continue;
             }
@@ -1897,7 +1913,9 @@ class KasaPlugin
                     `refresh: ${state.name || nativeId} protocol changed ${prevTransport} -> ${fresh.smartTransport}`,
                 );
             }
-            if (isSmartDevice && fresh.httpPort) {
+            const prevPort = storage?.getItem('port');
+            const updatePort = isSmartDevice && !!fresh.httpPort && (transportChanged || !prevPort);
+            if (updatePort && fresh.httpPort) {
                 storage?.setItem('port', String(fresh.httpPort));
             }
 
@@ -1909,8 +1927,10 @@ class KasaPlugin
                     if (transportChanged && fresh.smartTransport) {
                         dev.storageSettings.values.transport = fresh.smartTransport;
                     }
-                    if (fresh.httpPort) dev.storageSettings.values.port = fresh.httpPort;
-                    if (transportChanged || (prevIp && prevIp !== fresh.address)) dev.resetClient();
+                    if (updatePort && fresh.httpPort) dev.storageSettings.values.port = fresh.httpPort;
+                    if (transportChanged || (prevIp && prevIp !== fresh.address) || dev.isAuthBlocked()) {
+                        dev.resetClient();
+                    }
                     dev.refreshState().catch(() => {});
                 }
             }
@@ -2033,8 +2053,11 @@ class KasaPlugin
                 klapHeaders,
                 ...this.lastKlapReports.map(r => {
                     const d = r.device;
-                    const authStr =
-                        r.transport === 'unknown'
+                    const authStr = r.alreadyAdopted
+                        ? 'adopted'
+                        : r.listedUnderLegacy
+                          ? 'listed under UDP 9999'
+                          : r.transport === 'unknown'
                             ? 'unsupported'
                             : r.seedProbe
                               ? formatKlapSeedSummary(r.seedProbe)
@@ -2381,10 +2404,24 @@ class KasaPlugin
             let alreadyAdopted = 0;
             const existingNativeIds = new Set(deviceManager.getNativeIds());
             const existingMacs = new Set<string>();
+            // Only fall back to IP matching for adopted devices that don't have a MAC recorded
+            // yet (e.g. a freshly manually-added device before its first poll), so DHCP IP reuse
+            // can never hide a new device behind an older adopted device whose MAC is known.
+            const existingIpsWithoutMac = new Set<string>();
             for (const nativeId of existingNativeIds) {
                 if (!nativeId || isPluginChildNativeId(nativeId)) continue;
-                const macKey = normalizeMac(deviceManager.getDeviceState(nativeId)?.info?.mac);
-                if (macKey) existingMacs.add(macKey);
+                const state = deviceManager.getDeviceState(nativeId);
+                const macKey = normalizeMac(state?.info?.mac);
+                if (macKey) {
+                    existingMacs.add(macKey);
+                } else {
+                    const storage = deviceManager.getDeviceStorage(nativeId);
+                    const kasaClass = storage?.getItem('kasaClass') || '';
+                    if (kasaClass.startsWith('klap-')) {
+                        const ip = storage?.getItem('ip') || state?.info?.ip;
+                        if (ip) existingIpsWithoutMac.add(ip.trim());
+                    }
+                }
             }
 
             const legacyMacs = new Set<string>();
@@ -2412,7 +2449,13 @@ class KasaPlugin
                     (skipped.length ? `, unsupported: ${skipped.join(', ')}` : ''),
             );
 
-            await this.probeDiscoveredKlap(klapResults, existingNativeIds, existingMacs, legacyMacs);
+            await this.probeDiscoveredKlap(
+                klapResults,
+                existingNativeIds,
+                existingMacs,
+                existingIpsWithoutMac,
+                legacyMacs,
+            );
             void this.onDeviceEvent(ScryptedInterface.DeviceDiscovery, undefined);
         } catch (e) {
             this.console.error('kasa discovery failed', e);
@@ -2423,6 +2466,7 @@ class KasaPlugin
         klapResults: KlapDiscoveredDevice[],
         existingNativeIds: Set<ScryptedNativeId>,
         existingMacs: Set<string>,
+        existingIpsWithoutMac: Set<string>,
         legacyMacs: Set<string>,
     ): Promise<void> {
         if (!klapResults.length) {
@@ -2449,36 +2493,63 @@ class KasaPlugin
             }
         }
 
-        const reports = await probeKlapDevices(klapResults, extraCandidates);
+        // Filter out already-adopted, unsupported, and dual-protocol legacy responders BEFORE
+        // probing so clicking Discover never re-authenticates adopted devices (which could
+        // displace their active session or consume TPAP's 15-attempt lockout counter).
+        const toProbe: KlapDiscoveredDevice[] = [];
+        const skippedReports: KlapProbeReport[] = [];
+        let alreadyAdopted = 0;
+        let unsupported = 0;
+        for (const d of klapResults) {
+            if (!d.isKlap && !d.isTpap) {
+                unsupported++;
+                skippedReports.push({ device: d, transport: 'unknown' });
+                continue;
+            }
+            const macKey = normalizeMac(d.mac);
+            if (
+                existingNativeIds.has(d.deviceId) ||
+                (macKey && existingMacs.has(macKey)) ||
+                existingIpsWithoutMac.has(d.address)
+            ) {
+                alreadyAdopted++;
+                skippedReports.push({
+                    device: d,
+                    transport: d.isTpap ? 'tpap' : 'klap',
+                    alreadyAdopted: true,
+                });
+                continue;
+            }
+            // If a dual-protocol device also answered legacy UDP/9999 in this scan, keep only
+            // the legacy entry in Discover Devices while still noting it in the UDP 20002 table.
+            if (macKey && legacyMacs.has(macKey)) {
+                skippedReports.push({
+                    device: d,
+                    transport: d.isTpap ? 'tpap' : 'klap',
+                    listedUnderLegacy: true,
+                });
+                continue;
+            }
+            toProbe.push(d);
+        }
+
+        const probedReports = await probeKlapDevices(toProbe, extraCandidates);
+        const reports = [...probedReports, ...skippedReports];
         reports.sort((a, b) => a.device.address.localeCompare(b.device.address, undefined, { numeric: true }));
         this.lastKlapReports = reports;
 
         let klapNew = 0;
         let tpapNew = 0;
-        let alreadyAdopted = 0;
-        let unsupported = 0;
-        for (const report of reports) {
+        for (const report of probedReports) {
             const d = report.device;
-            if (!d.isKlap && !d.isTpap) {
-                unsupported++;
-                continue;
-            }
-            const macKey = normalizeMac(d.mac);
-            if (existingNativeIds.has(d.deviceId) || (macKey && existingMacs.has(macKey))) {
-                alreadyAdopted++;
-                continue;
-            }
-            // If a dual-protocol device also answered legacy UDP/9999 in this scan, keep only
-            // the legacy entry so it doesn't appear twice in Discover Devices.
-            if (macKey && legacyMacs.has(macKey)) continue;
             this.upsertDiscoveredKlap(d.deviceId, report);
             if (d.isTpap) tpapNew++;
             else klapNew++;
         }
 
-        const defaultAcceptedCount = reports.filter(r => r.seedProbe?.defaultCredsAccepted).length;
+        const defaultAcceptedCount = probedReports.filter(r => r.seedProbe?.defaultCredsAccepted).length;
         this.console.log(
-            `kasa udp/20002 discovery: ${reports.length} responder(s), ` +
+            `kasa udp/20002 discovery: ${klapResults.length} responder(s), ` +
                 `${klapNew} new KLAP, ${tpapNew} new TPAP, ${alreadyAdopted} already adopted` +
                 (unsupported ? `, ${unsupported} unsupported` : '') +
                 `, ${defaultAcceptedCount} using default auth`,
