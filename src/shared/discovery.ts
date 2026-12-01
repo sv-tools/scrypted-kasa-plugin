@@ -46,7 +46,7 @@ export interface KasaDiscoveredDevice {
 
 // Compute IPv4 broadcast addresses of every non-loopback interface so the probe reaches every
 // LAN even on hosts with multiple NICs. Falls back to the global 255.255.255.255 always.
-function broadcastAddresses(): string[] {
+export function broadcastAddresses(): string[] {
     const addrs = new Set<string>(['255.255.255.255']);
     const ifaces = networkInterfaces();
     for (const name of Object.keys(ifaces)) {
@@ -66,7 +66,7 @@ function broadcastAddresses(): string[] {
 // unicast sweeps when broadcast misses devices. Networks that aren't exactly /24 are skipped
 // — sweeping a /23 or larger would flood, and treating a /25 or smaller as /24 would send
 // probes outside the actual subnet (wasted traffic + neighbor confusion).
-function* localSubnetIps(): Generator<string> {
+export function* localSubnetIps(): Generator<string> {
     // De-dupe across interfaces — multi-homed hosts (Wi-Fi + Ethernet on the same /24,
     // VPN tunnels, etc.) would otherwise yield the same address twice and burn ~750 ms
     // resending probes that have already been sent. Generator avoids materializing the full

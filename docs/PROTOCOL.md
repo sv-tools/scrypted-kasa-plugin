@@ -5,18 +5,17 @@ to write a driver in any language. None of these interfaces require the TP-Link 
 cameras and Matter-era devices only need your Kasa account email and password, which they verify
 locally.
 
-Three protocol families are covered here; this plugin implements the first two:
+Three protocol families are covered here, all implemented by this plugin:
 
-| Family                                                               | Devices                              | Transport                     | Auth                       |
-| -------------------------------------------------------------------- | ------------------------------------ | ----------------------------- | -------------------------- |
-| [Smart home (IoT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON | none                       |
-| [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443  | Kasa account, HTTP Basic   |
-| [Matter-era switches and plugs](#matter-era-switches-and-plugs-klap) | KS205, KS225, EP40M                  | HTTP on TCP 80, KLAP          | Kasa account, SHA-1 hashes |
+| Family                                                               | Devices                              | Transport                          | Auth                            |
+| -------------------------------------------------------------------- | ------------------------------------ | ---------------------------------- | ------------------------------- |
+| [Smart home (IoT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON      | none                            |
+| [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443       | Kasa account, HTTP Basic        |
+| [Matter-era switches and plugs](#matter-era-switches-and-plugs-klap) | KS205, KS225, EP40M                  | HTTP on TCP 80, KLAP v2 or TPAP    | Kasa account or factory default |
 
-Cameras and legacy smart home devices answer the same [UDP discovery](#discovery-udp-9999) probe.
-Matter-era switches and plugs do not listen on port 9999 at all, which is why they never appear in
-discovery; their local interface is documented at the end of this file as a starting point for a
-future driver.
+Cameras and legacy smart home devices answer the [UDP 9999 discovery](#discovery-udp-9999) probe.
+Matter-era switches and plugs do not listen on port 9999 at all; they are discovered on
+[UDP port 20002](#discovery-port-20002) using TP-Link's TDP v2 binary envelope.
 
 The devices verified with this plugin are listed under [Tested devices](#tested-devices).
 
@@ -667,28 +666,45 @@ These error codes are identical across the KC410S, KC420WS, and KD110.
 
 ## Matter-era switches and plugs (KLAP)
 
-> **Note:** This section is based on static analysis of vendor OTA firmware images rather than live
-> testing against physical devices. See [References](#references) for the images and analysis
-> scripts.
-
-Newer Matter-capable switches and plugs—specifically KS205 (1.1.1), KS225 (1.1.1), and EP40M
-(1.1.0)—run on a Realtek Ameba-Z2 SoC and support Matter commissioning (for example, in Apple
-Home). Unlike earlier Kasa smart home devices, the legacy port 9999 interface is not compiled into
-their firmware at all (`get_sysinfo` does not exist anywhere in these images). The KS230V2 is a
-transition case: 1.0.11 registers no HTTP routes and answers only `get_sysinfo`, while 1.1.3
-registers the same `/app/handshake1`, `/app/handshake2` and `/app/request` routes and advertises
-`KLAP` in its discovery reply.
+Newer Matter-capable switches and plugs—specifically KS205, KS225, and EP40M—run on a Realtek
+Ameba-Z2 SoC and support Matter commissioning (for example, in Apple Home). Unlike earlier Kasa
+smart home devices, the legacy port 9999 interface is not compiled into their firmware at all
+(`get_sysinfo` does not exist anywhere in these images). The KS230V2 is a transition case: 1.0.11
+registers no HTTP routes and answers only `get_sysinfo`, 1.1.3 registers the same `/app/handshake1`,
+`/app/handshake2`, and `/app/request` routes and advertises `KLAP`, and 1.1.4 answers both UDP 9999
+and UDP 20002 (`KLAP`, `lv: 2`).
 
 ### Discovery (port 20002)
 
-These devices still run a local HTTP server alongside TP-Link's newer discovery handler on port
-20002. Instead of the XOR-obfuscated `get_sysinfo` envelope, port 20002 replies with a JSON object
-containing `device_id`, `owner`, `model_name`, `device_model`, `mac`, `is_support_iot_cloud`,
+These devices run TP-Link's TDP v2 discovery handler on UDP port 20002 alongside a local HTTP
+server on TCP port 80.
+
+Probe packet format (16-byte big-endian binary header + UTF-8 JSON payload):
+
+| Offset | Size | Field        | Value                                                               |
+| ------ | ---- | ------------ | ------------------------------------------------------------------- |
+| 0      | 1    | Version      | `0x02`                                                              |
+| 1      | 1    | Reserved     | `0x00`                                                              |
+| 2–3    | 2    | Opcode       | `0x0001` (discovery probe)                                          |
+| 4–5    | 2    | Payload size | `uint16 BE` length of the JSON payload                              |
+| 6      | 1    | Flags        | `0x11`                                                              |
+| 7      | 1    | Padding      | `0x00`                                                              |
+| 8–11   | 4    | Serial       | Random `uint32`                                                     |
+| 12–15  | 4    | Checksum     | IEEE 802.3 CRC32 over the full packet with `0x5A6B7C8D` in bytes 12–15 |
+
+Send `{"params":{"rsa_key":"-----BEGIN PUBLIC KEY-----\n…\n-----END PUBLIC KEY-----\n"}}` as the
+JSON payload (a 1024-bit RSA public key PEM is sufficient; it also wakes lazily initialized local
+HTTP servers). Broadcast to `255.255.255.255` and each interface's subnet broadcast address, and
+send paced unicast probes across the local `/24`.
+
+The device replies on UDP 20002 with the same 16-byte TDP header followed by a UTF-8 JSON object
+(`{"result":{…},"error_code":0}`) containing `device_id`, `owner` (uppercase hex `md5(username)`
+when cloud-bound), `model_name`, `device_model`, `device_type`, `mac`, `is_support_iot_cloud`,
 `protocol_version`, `factory_default`, and a `mgt_encrypt_schm` block advertising:
 
 - `http_port: 80`
 - `lv: 2`
-- `encrypt_type: "KLAP"`
+- `encrypt_type: "KLAP"` (or `"TPAP"` on newer KS205/EP40M firmware builds, which do not use KLAP)
 - `is_support_https: 0`
 
 ### HTTP routes
@@ -719,29 +735,63 @@ The vendor's release pages list KS205 1.4.0 (Build 260907), EP40M 1.4.0 (Build 2
 (KS225 1.1.1, KS205 1.1.1, EP40M 1.1.0) as the fix for the unprotected local protocol, which matches
 the pre-KLAP 1.0.0 images in the archive.
 
-### KLAP handshake and requests
+### KLAP v2 handshake and requests
 
-1. **`POST /app/handshake1`** — Authenticates the client and begins a session.
-   - Expects a JSON body with `username_sha1str`, `password_sha1str`, `username_md5str`, and
-     `is_default`.
-   - If `username_sha1str` is not 40 characters (a full SHA-1 hex digest), the device falls back to
-     `username_md5str`.
-   - The device hashes the username and password from its stored account record using SHA-1 and
-     compares them against the request. If the device has never been bound to a cloud account, it
-     falls back to the factory default `test@tp-link.net` / `test`.
-   - **Success:** Returns 48 raw bytes (a 16-byte nonce followed by a 32-byte digest) and a
-     `Set-Cookie: TP_SESSIONID=<session>;TIMEOUT=<seconds>` header.
-   - **Failure:** Returns `{"error_code":9999}` (the firmware does not use a distinct status code
-     for rejected logins).
+Verified live against KS205, KS225, EP40M, and KS230 hardware:
 
-2. **`POST /app/handshake2`** — Completes mutual verification and exchanges session keys.
-   - Requires the `TP_SESSIONID` cookie from step 1 and a 32-byte request body.
-   - The device compares that 32-byte body against a SHA-256 digest computed over the handshake
-     seeds and the stored session key.
-   - **Success:** Moves the session into its established state (internal state 2) and returns the
-     `lsk` and `ldk` keys used to encrypt subsequent request payloads.
+First compute the credential digest (`auth_hash`, 32 bytes):
 
-3. **`POST /app/request`** — Sends encrypted device commands over the established session.
+```
+auth_hash = SHA256( SHA1(utf8(username)) || SHA1(utf8(password)) )
+```
+
+*(KLAP v1, `lv: 1`, uses `MD5(MD5(username) || MD5(password))` and omits `remote_seed` from the
+handshake hashes.)*
+
+1. **`POST /app/handshake1`** — Exchanges seeds and lets the client verify credentials.
+   - Request body: **16 raw random bytes** (`local_seed`), `Content-Type: application/octet-stream`.
+     *(Sending a JSON body returns `HTTP 400` with an empty body; the `username_sha1str` /
+     `password_sha1str` / `username_md5str` / `is_default` strings visible in firmware static
+     analysis belong to the device's internal stored account record, not the HTTP body.)*
+   - **Response:** `200 OK`, `Set-Cookie: TP_SESSIONID=<session>;TIMEOUT=<seconds>`, and **48 raw
+     bytes**: `remote_seed` (bytes 0–15) followed by `server_hash` (bytes 16–47).
+   - **Client check:** Verify `server_hash == SHA256(local_seed || remote_seed || auth_hash)`.
+     Because the client checks locally, a single `handshake1` reveals whether the device is using
+     the factory default `test@tp-link.net` / `test` or a cloud-bound Kasa account without sending
+     passwords over the wire.
+
+2. **`POST /app/handshake2`** — Completes mutual verification and activates the session.
+   - Send `Cookie: TP_SESSIONID=<session>` and a **32-byte raw body**:
+     `SHA256(remote_seed || local_seed || auth_hash)`.
+   - **Success:** Returns `200 OK` (empty body) and activates the session on the device.
+
+3. **Session key derivation** (computed locally by both client and device from
+   `local_hash = local_seed || remote_seed || auth_hash`):
+   - `key = SHA256("lsk" || local_hash)[0..16]` (16-byte AES-128-CBC key)
+   - `iv_full = SHA256("iv" || local_hash)`:
+     - `iv_prefix = iv_full[0..12]` (12 bytes)
+     - `seq = int32_be(iv_full[28..32])` (signed 32-bit initial sequence number)
+   - `sig = SHA256("ldk" || local_hash)[0..28]` (28-byte signature salt)
+
+4. **`POST /app/request?seq=<seq>`** — Sends encrypted SMART JSON commands.
+   - Increment `seq = int32(seq + 1)` before each request (strictly serialize calls per session).
+   - `iv = iv_prefix || int32_be(seq)` (16 bytes).
+   - `ciphertext = AES-128-CBC(key, iv, PKCS7(utf8(json)))`.
+   - `signature = SHA256(sig || int32_be(seq) || ciphertext)` (32 bytes).
+   - Send `signature || ciphertext` with `Cookie: TP_SESSIONID=<session>`.
+   - **Response:** `resp_sig[0..32] || resp_ciphertext[32..]`. Verify
+     `resp_sig == SHA256(sig || int32_be(seq) || resp_ciphertext)` and decrypt with `AES-128-CBC`
+     using the same `key` and `iv`. HTTP `403` means the session expired; re-run `handshake1`/`2`.
+
+#### SMART JSON commands (inside `/app/request`)
+
+| Purpose                   | Request                                                                                                              | Result                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Read device state & info  | `{"method":"get_device_info"}`                                                                                       | `model`, `hw_ver`, `fw_ver`, `nickname` (base64 UTF-8), `device_on`, `brightness` (dimmers), `child_num` |
+| Set on/off or brightness  | `{"method":"set_device_info","params":{"device_on":true,"brightness":80}}`                                           | `error_code` (`0` = success)                                         |
+| Status LED read / write   | `{"method":"get_led_info"}` / `{"method":"set_led_info","params":{"led_rule":"always"\|"never"}}`                    | `led_status`, `led_rule`                                             |
+| Multi-outlet child list   | `{"method":"get_child_device_list"}`                                                                                 | `child_device_list`: `{device_id, position, nickname (base64), device_on}` |
+| Control one child outlet  | `{"method":"control_child","params":{"device_id":"<id>","requestData":{"method":"set_device_info","params":{"device_on":true}}}}` | `error_code`                                                         |
 
 ### Where the credential comes from
 
@@ -757,21 +807,47 @@ fed from TP-Link's cloud:
 - `unbindDevice` (`0x9b05f424`): a successful unbind zeroes the credential fields.
 - Default seeding (`0x9b05ad18`, `0x9b05b2c0`, `0x9b05bf0c`): when the record is empty, the firmware
   installs `test@tp-link.net` / `test` and their SHA-1 digests. A device that has never been bound to
-  an account therefore authenticates with those factory defaults.
+  an account therefore authenticates with those factory defaults—**confirmed on live KS205, KS225,
+  and EP40M devices commissioned solely via Matter**, even though they report `factory_default: false`.
 
 Resetting a device means clearing that record (`0x9b05bf0c` restores the defaults), and the only
 triggers are the app, the cloud unbind endpoints, `sys_reset`, `set_factory_mode`, or the physical
 reset button (`button:rst` in the device's static description). Nothing reachable from the LAN does it.
 
-The practical consequence: the credential you use for a KLAP device is whatever TP-Link account the
-device is bound to. Binding is a cloud operation, so you cannot put your own credential on an
-unpaired device without going through the app.
+The practical consequence: a KLAP device commissioned only through Matter accepts the factory
+default `test@tp-link.net` / `test`, while a device bound to TP-Link's cloud authenticates with
+that Kasa account.
+
+### TPAP (SPAKE2+ / AES-128-CCM) on newer firmware
+
+Newer Matter-era firmware builds (observed on KS205 and EP40M `1.4.0`) disable `/app/handshake1`
+(`HTTP 403`) and advertise `encrypt_type: "TPAP"` (`lv: 2`, `http_port: 80`) in the UDP 20002
+discovery reply. They run TP-Link's TPAP (SPAKE2+) handshake over plain HTTP port 80 (`tls: 0`):
+
+1. **`POST /`** with `{"method":"login","params":{"sub_method":"discover"}}` — returns `mac` and a
+   `tpap` object (`tls`, `dac`, `noc`, `pake`, `port`):
+   - `pake: [0]` (`default_userpw`) — seen on unbound / Matter-only units (`dac: 0, noc: 0`). The
+     passcode is derived from the device's MAC address with no Kasa account required:
+     `HKDF-SHA256("GqY5o136oa4i6VprTlMW2DpVXxmfW8" || mac[3..6] || mac[0..3], salt="tp-kdf-salt-default-passcode", info="tp-kdf-info-default-passcode", 32)` formatted as uppercase hex.
+   - `pake: [2]` (`userpw`) — seen on cloud-bound units (`dac: 1, noc: 1`), using the Kasa account
+     credentials (`username + "/" + password` or transformed per `extra_crypt`).
+2. **`POST /`** with `{"method":"login","params":{"sub_method":"pake_register","username":md5("admin"),"user_random":"<b64 32B>","cipher_suites":[1],"encryption":["aes_128_ccm","chacha20_poly1305","aes_256_ccm"],"passcode_type":"default_userpw"|"userpw","stok":null}}` — returns `dev_salt`, `dev_random`, `dev_share` (65-byte NIST P-256 point), `iterations`, `cipher_suites`, `encryption`, and optional `extra_crypt`.
+3. **SPAKE2+ (RFC 9383, NIST P-256):**
+   - Derive `w, h` from `PBKDF2-SHA256(cred, dev_salt, iterations, 80)` (`w = int(dk[0..40]) mod n`,
+     `h = int(dk[40..80]) mod n`).
+   - Compute `L = x*G + w*M`, `Rp = R - w*N`, `Z = x*Rp`, `V = h*Rp`, transcript
+     `T = SHA256(len64(SHA256("PAKE V1" || user_random || dev_random)) || len64("") || len64("") || len64(M) || len64(N) || len64(L) || len64(R) || len64(Z) || len64(V) || len64(encode_w(w)))`.
+   - Derive `KcA || KcB = HKDF(T, zeros(32), "ConfirmationKeys", 64)` and
+     `shared = HKDF(T, zeros(32), "SharedKey", 32)`.
+4. **`POST /`** with `{"method":"login","params":{"sub_method":"pake_share","user_share":"<b64 L>","user_confirm":"<b64 HMAC(KcA, R)>"}}` — verifies `dev_confirm == HMAC(KcB, L)` and returns `stok` (or `sessionId`) and `start_seq`. *(Failed attempts increment a lockout counter — 15 attempts before lockout.)*
+5. **`POST /stok=<stok>/ds`** (`application/octet-stream`) — derives `key` and 12-byte `base_nonce`
+   from `shared` via `HKDF-SHA256` (`tp-kdf-salt-aes128-key` / `tp-kdf-info-aes128-key`,
+   `tp-kdf-salt-aes128-iv` / `tp-kdf-info-aes128-iv`), then sends
+   `u32be(seq) || AES-128-CCM(key, base_nonce[0..8] || u32be(seq), utf8(json), tag=16)` carrying the
+   same SMART JSON commands above.
 
 ### Implementation notes
 
-- **Open question:** Static analysis does not completely pin down how the `handshake2` SHA-256
-  digest inputs are assembled, so anyone implementing a client will need to confirm that step
-  against real hardware.
 - **Independent of Matter state:** Nothing in the firmware disables the local HTTP server based on
   whether the device has been commissioned over Matter.
 - **Credentials come from the cloud bind:** the hashes KLAP verifies are written during binding
@@ -790,17 +866,21 @@ unpaired device without going through the app.
 | Video doorbell                | KD110              | stream, snapshot, motion (including doorbell press as motion)                   |
 | Other cameras                 | KC200, KC401, EC71 | stream and talk                                                                 |
 | Energy-monitoring plug        | EP25(US)           | relay, energy monitoring, discovery                                             |
-| 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name`                               |
+| 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name` (also answers UDP 20002 KLAP) |
 | Energy-monitoring plug        | KP115(US) hw 1.0   | relay, energy monitoring, discovery                                             |
-
-The Matter-era models (KS205, KS225, EP40M) described in the KLAP section have not been tested with
-this plugin; because they do not answer port 9999 discovery, the plugin cannot reach them.
+| Matter smart switch           | KS205(US)          | UDP 20002 discovery, KLAP v2 (fw 1.1.1) and TPAP SPAKE2+ (fw 1.4.0)             |
+| Matter dimmer switch          | KS225(US)          | UDP 20002 discovery, KLAP v2 (fw 1.1.1), relay, brightness, status LED          |
+| Matter outdoor smart plug     | EP40M(US)          | UDP 20002 discovery, KLAP v2 (fw 1.1.0) and TPAP SPAKE2+ (fw 1.4.0), 2 outlets  |
 
 ## References
 
 - [go2rtc `pkg/kasa`](https://github.com/AlexxIT/go2rtc/tree/master/pkg/kasa): camera stream format.
-- Legacy TP-Link smart home protocol, also implemented by
+- Legacy TP-Link smart home and KLAP protocols, also implemented by
   [python-kasa](https://github.com/python-kasa/python-kasa).
+- TPAP SPAKE2+ reference implementations:
+  [epg-pers/tapo-rv30-ha](https://github.com/epg-pers/tapo-rv30-ha),
+  [raymondlo84/tapo-tpap-client](https://github.com/raymondlo84/tapo-tpap-client), and
+  [freeKC/tapo-v4-protocol](https://github.com/freeKC/tapo-v4-protocol).
 - Firmware analysis: the camera and KLAP findings above were verified against vendor OTA images
   (KC410S, KC420WS, KD110, KS205, KS225, EP40M, KS230V2) in the
   [kasa-firmware](https://github.com/svilgelm/kasa-firmware) archive—specifically `ulinkied` and
@@ -809,5 +889,6 @@ this plugin; because they do not answer port 9999 discovery, the plugin cannot r
   `scripts/route_table.py`, `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
   `scripts/firmware_releases.py` and `scripts/firmware_index.py` record which vendor builds exist and
   which ones the CDN still serves (`reports/firmware-releases.json`, `reports/firmware-index.json`).
-- Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`, `src/iot/`,
-  `src/camera/api.ts`, `src/camera/intercom.ts`, `src/camera/linkie.ts`, `src/camera/http.ts`.
+- Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`, `src/shared/klap.ts`,
+  `src/shared/tpap.ts`, `src/iot/`, `src/camera/api.ts`, `src/camera/intercom.ts`,
+  `src/camera/linkie.ts`, `src/camera/http.ts`.

@@ -23,21 +23,22 @@ The published tarball **must** contain `dist/plugin.zip` — Scrypted's `install
 
 Single Scrypted plugin (`KasaPlugin`) that adopts two unrelated TP-Link Kasa device families behind one discovery flow.
 
-### Two protocol families, one discovery
+### Three protocol families, one discovery
 
 - **Cameras** (`src/camera/`) — three separate HTTPS endpoints per camera, all on different ports:
   - `:19443/https/stream/mixed` — receive (multipart H.264 + G.711µ); re-packetized as RTP into a local RTSP server (`spawnKasaStream`) for Scrypted to consume.
   - `:18443/https/speaker/audio/g711block` — talk (uplink chunked POST, multipart parts of 20 ms G.711µ blocks).
   - `:10443/data/LINKIE2.json` — control plane (spotlight, siren, status LED). Wire format: form-encoded `content=<base64(xor_ab(json))>`, requires `User-Agent: Kasa/...` and Basic auth.
   - Auth uses the cloud account password, but with **different encodings per endpoint**: receive = `base64(plaintext)`, talk + LINKIE2 = `md5_hex(plaintext)`. The two encodings live side by side in `src/camera/http.ts` (`kasaStreamAuth`, `kasaControlAuth`) — don't homogenize.
-- **IOT devices** (`src/iot/`) — plugs/switches/dimmers/bulbs over local TCP/9999. Wire format: 4-byte BE length prefix + XOR-AB(plaintext-json). No cloud auth. Same XOR-AB cipher (`src/shared/cipher.ts`) is used for UDP/9999 discovery.
-- **Discovery** (`src/shared/discovery.ts`) — single UDP/9999 sweep finds both families: a broadcast plus a paced unicast of every IP on the connected /24. Newer camera firmware drops the broadcast but answers the unicast; pacing is required to avoid kernel coalescing. Larger subnets (/23+) are skipped.
+- **Legacy IOT devices** (`src/iot/`) — plugs/switches/dimmers/bulbs over local TCP/9999. Wire format: 4-byte BE length prefix + XOR-AB(plaintext-json). No cloud auth. Same XOR-AB cipher (`src/shared/cipher.ts`) is used for UDP/9999 discovery.
+- **Matter-era KLAP & TPAP devices** (`src/shared/klap.ts`, `src/shared/tpap.ts`, `src/iot/klap-device.ts`) — switches, dimmers, and single/multi-outlet plugs (KS205, KS225, EP40M) over local HTTP/80 SMART JSON using either KLAP v2 (AES-128-CBC + SHA-256) or TPAP (zero-dependency NIST P-256 SPAKE2+ + AES-128-CCM). Unbound units authenticate with TP-Link's factory defaults (`test@tp-link.net`/`test` for KLAP, MAC-derived HKDF `default_userpw` for TPAP `pake: [0]`); cloud-bound units use Kasa account credentials. `KasaKlapDevice` handles automatic KLAP ↔ TPAP failover when firmware updates change the active transport, and `KasaKlapPlug` publishes multi-outlet child devices (`-outlet-N`, filtered via `isKlapChildNativeId()`).
+- **Discovery** (`src/shared/discovery.ts`, `src/shared/klap.ts`) — unified sweep running UDP/9999 (cameras + legacy IOT) and UDP/20002 TDP v2 (KLAP/TPAP) in parallel: a broadcast plus a paced unicast of every IP on each connected /24. Newer camera firmware drops the broadcast but answers the unicast; pacing is required to avoid kernel coalescing. Larger subnets (/23+) are skipped.
 
 ### Device class routing
 
-`main.ts` persists a `kasaClass` storage marker (`camera | plug | switch | dimmer | bulb`) at adoption. **This marker is the source of truth for `KasaPlugin.instantiateDevice`**, not the Scrypted device type — multiple `kasaClass` values can map to the same `ScryptedDeviceType.Light` (true bulbs and dimmer plugs/switches both surface as Light). The fallback in `instantiateDevice` (legacy `dimmer=true` flag, then device-type sniff) handles devices adopted before `kasaClass` existed; preserve it.
+`main.ts` persists a `kasaClass` storage marker (`camera | plug | switch | dimmer | bulb | klap-plug | klap-switch | klap-dimmer`) at adoption via `registerWithClass()` (using `pendingKasaClass` so synchronous `getDevice()` callbacks inside `onDeviceDiscovered()` see the class before storage is written). **This marker is the source of truth for `KasaPlugin.instantiateDevice`**, not the Scrypted device type — multiple `kasaClass` values can map to the same `ScryptedDeviceType.Light` (true bulbs and dimmer plugs/switches both surface as Light). The fallback in `instantiateDevice` (legacy `dimmer=true` flag, then device-type sniff) handles devices adopted before `kasaClass` existed; preserve it.
 
-`classifyKasa()` (in `main.ts`) only returns the four families auto-discovery can detect from sysinfo; `'dimmer'` is added later by `adoptIotDevice()` when the device exposes brightness, and the manual "Add device" dialog can persist any of the five.
+`classifyKasa()` (in `main.ts`) only returns the four legacy families auto-discovery can detect from sysinfo; `'dimmer'` is added later by `adoptIotDevice()` when the device exposes brightness, KLAP/TPAP devices map to `klap-plug | klap-switch | klap-dimmer`, and the manual "Add device" dialog can persist any of them.
 
 Camera child devices (spotlight, siren, privacy) use suffixed nativeIds (`<camera-id>-spotlight`, `-siren`, `-privacy`). Anywhere we walk `getNativeIds()` (refresh, migrations, inventory), filter these out with `isCameraChildNativeId()` — they share the parent's sysinfo and would otherwise be re-published or double-counted. The children are rows of the `CAMERA_CHILDREN` table (suffix, label, device type, how to switch it), all served by one `KasaCameraChild` class; a new child type is a new row plus its probe in `refreshChildDevicesInternal`, and `isCameraChildNativeId()` picks up the suffix from the table.
 
