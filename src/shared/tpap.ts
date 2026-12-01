@@ -337,7 +337,6 @@ export class TpapClient implements SmartDeviceClient {
                     Connection: 'keep-alive',
                 },
                 agent: this.agent,
-                ...(this.useHttps ? { rejectUnauthorized: false } : {}),
             };
 
             const transport = this.useHttps ? https : http;

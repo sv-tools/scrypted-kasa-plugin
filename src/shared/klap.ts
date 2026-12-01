@@ -179,12 +179,12 @@ function crc32(buf: Buffer): number {
 
 // Newer TP-Link TDP v2 firmware expects a JSON body carrying an RSA public key PEM (and some
 // builds require it to wake a lazily initialized local HTTP server). We never decrypt anything
-// with this key, so generate a 1024-bit public key once lazily and reuse its JSON payload.
+// with this key, so generate a 2048-bit public key once lazily and reuse its JSON payload.
 let cachedRsaPayload: Buffer | undefined;
 function getTdpRsaPayload(): Buffer {
     if (!cachedRsaPayload) {
         const { publicKey } = crypto.generateKeyPairSync('rsa', {
-            modulusLength: 1024,
+            modulusLength: 2048,
             publicKeyEncoding: { type: 'spki', format: 'pem' },
             privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
         });
@@ -576,7 +576,6 @@ export class KlapClient implements SmartDeviceClient {
                 path,
                 headers,
                 agent: this.agent,
-                ...(this.useHttps ? { rejectUnauthorized: false } : {}),
             };
 
             const transport = this.useHttps ? https : http;
