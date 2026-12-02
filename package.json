@@ -90,9 +90,10 @@
       "adm-zip": "^0.6.1",
       "@babel/core": "^7.29.7",
       "webpack-bundle-analyzer": {
-         "ws": "^7.5.13"
+         "ws": "^7.5.14"
       },
-      "minimatch": "^11.0.1"
+      "minimatch": "^11.0.8",
+      "glob": "^14.0.6"
    },
    "engines": {
       "node": ">=20"
