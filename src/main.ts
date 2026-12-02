@@ -33,7 +33,13 @@ import sdk, {
 import { StorageSettings } from '@scrypted/sdk/storage-settings';
 import child_process, { ChildProcess } from 'child_process';
 import { randomBytes } from 'crypto';
-import { fetchKasaSnapshot, KASA_DEFAULT_PORT, KasaClient, KasaSnapshotError } from './camera/api';
+import {
+    fetchKasaSnapshot,
+    KASA_DEFAULT_PORT,
+    KASA_STREAM_CONNECT_TIMEOUT_MS,
+    KasaClient,
+    KasaSnapshotError,
+} from './camera/api';
 import { KASA_TALK_PORT, KasaTalkSession } from './camera/intercom';
 import { KASA_LINKIE_CAMERA_OFF, KasaLinkieClient, KasaLinkieError, KasaPtzDirection } from './camera/linkie';
 import { KasaStreamHandle, registerLiveCleanup, spawnKasaStream } from './camera/stream';
@@ -137,6 +143,16 @@ class StreamServerDownError extends Error {
     constructor() {
         super('Kasa camera video stream is down (connection refused)');
         // Drop the stack: the state is logged once when it starts, and this on every retry.
+        this.stack = this.message;
+    }
+}
+
+// The stream error while "Disconnect video stream" is enabled so another client can use the
+// camera's single live stream slot; getVideoStream holds on it.
+class StreamDisconnectedError extends Error {
+    constructor(message = 'Kasa camera video stream is disconnected in Settings') {
+        super(message);
+        // Drop the stack: it's an expected state, not a fault, and it's logged on every retry.
         this.stack = this.message;
     }
 }
@@ -477,12 +493,15 @@ class KasaCamera
     private released = false;
     // Stream attempts parked in waitForCameraOn(), woken early when Privacy Mode is turned off.
     private cameraOffWaiters = new Set<() => void>();
+    // Stream attempts parked in waitWhileStreamDisconnected(), woken early when "Disconnect
+    // video stream" is turned back off or the camera is released.
+    private streamDisconnectedWaiters = new Set<() => void>();
     // Set while :19443 refuses connections but the control plane still answers: the camera's
     // stream server has died. Holds the time we first saw it, for the one-shot log line, the
     // recovery message, and the auto-reboot grace period.
     private streamDownSince?: number;
     private lastAutoRebootAt = 0;
-    private streamStatus?: { state: 'active' | 'down' | 'off'; since: number; detail?: string };
+    private streamStatus?: { state: 'active' | 'down' | 'off' | 'disconnected'; since: number; detail?: string };
     // Kill switches for any in-flight video streams. Stored so we can tear them down when
     // the user changes network/auth settings — otherwise the existing TCP connection keeps
     // talking to the old IP and clients see "phantom" video from a stale endpoint.
@@ -519,6 +538,7 @@ class KasaCamera
         // Probe-and-register child devices once settings are available. process.nextTick
         // defers past constructor so storageSettings is fully wired.
         process.nextTick(() => {
+            if (this.storageSettings.values.disconnectStream) this.setStreamStatus('disconnected');
             // Resume watching for the camera coming back on even if the probe below can't reach
             // it; otherwise a persisted "off" would stay off in HomeKit indefinitely.
             if (this.privacyMode) this.setPrivacyPoll(true);
@@ -581,7 +601,7 @@ class KasaCamera
     // rebroadcast mixin claims Online above us, the server only keeps the topmost implementer's
     // value, and that mixin never sets it false for a single-stream camera, so a camera whose
     // stream server died still read as online. Only the stream attempt knows, so it records this.
-    private setStreamStatus(state: 'active' | 'down' | 'off', detail?: string): void {
+    private setStreamStatus(state: 'active' | 'down' | 'off' | 'disconnected', detail?: string): void {
         const prev = this.streamStatus;
         if (prev?.state === state && prev.detail === detail) return;
         this.streamStatus = { state, detail, since: prev?.state === state ? prev.since : Date.now() };
@@ -601,6 +621,12 @@ class KasaCamera
             return { value: `Active for ${ago}`, description: 'The latest connection to the video stream succeeded.' };
         if (s.state === 'off')
             return { value: `Off for ${ago}`, description: 'The camera is turned off (Privacy Mode).' };
+        if (s.state === 'disconnected')
+            return {
+                value: `Disconnected for ${ago}`,
+                description:
+                    'Video stream is disconnected in Settings so another app or system can connect to the camera.',
+            };
         return {
             value: `Down for ${ago}`,
             description: s.detail || 'The latest connection to the video stream failed.',
@@ -1050,6 +1076,14 @@ class KasaCamera
             type: 'password',
             description: 'The TP-Link/Kasa account password.',
         },
+        disconnectStream: {
+            title: 'Disconnect video stream',
+            type: 'boolean',
+            defaultValue: false,
+            description:
+                'Close the live video stream and pause reconnects so another app or system can connect to the ' +
+                'camera (Kasa cameras accept only one live stream at a time). Turn back off to resume video in Scrypted.',
+        },
         autoReboot: {
             title: 'Auto-reboot when video stops',
             type: 'boolean',
@@ -1155,6 +1189,22 @@ class KasaCamera
             return;
         }
         await this.storageSettings.putSetting(key, value);
+        if (key === 'disconnectStream') {
+            if (this.storageSettings.values.disconnectStream) {
+                this.console.log('video stream disconnected; another client may connect to the camera');
+                this.setStreamStatus('disconnected');
+                this.closeVideoStreams();
+                this.wakeCameraOffWaiters();
+            } else {
+                this.console.log('video stream re-enabled; resuming');
+                if (this.streamStatus?.state === 'disconnected') {
+                    this.streamStatus = undefined;
+                    this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+                }
+                this.wakeStreamDisconnectedWaiters();
+            }
+            return;
+        }
         if (key === 'cameraMotion' || key === 'cameraSnapshots') {
             await this.applyCameraFeatures();
             return;
@@ -1271,7 +1321,7 @@ class KasaCamera
             );
         }
 
-        if (this.released) return e;
+        if (this.released || this.storageSettings.values.disconnectStream) return e;
         if (
             autoReboot &&
             now - this.streamDownSince >= STREAM_DOWN_REBOOT_AFTER_MS &&
@@ -1294,12 +1344,34 @@ class KasaCamera
         for (const wake of [...this.cameraOffWaiters]) wake();
     }
 
+    wakeStreamDisconnectedWaiters(): void {
+        for (const wake of [...this.streamDisconnectedWaiters]) wake();
+    }
+
+    // Holds a stream attempt while "Disconnect video stream" is enabled, up to deadline
+    // (MAX_STREAM_HOLD_MS), slowing the rebroadcast plugin's ~5 s retry loop without touching
+    // the camera's stream port. Turning the toggle back off wakes the hold immediately.
+    private async waitWhileStreamDisconnected(deadline: number): Promise<boolean> {
+        while (!this.released && this.storageSettings.values.disconnectStream && Date.now() < deadline) {
+            await new Promise<void>(resolve => {
+                const wake = () => {
+                    clearTimeout(timer);
+                    this.streamDisconnectedWaiters.delete(wake);
+                    resolve();
+                };
+                const timer = setTimeout(wake, Math.max(0, deadline - Date.now()));
+                this.streamDisconnectedWaiters.add(wake);
+            });
+        }
+        return !this.released && !this.storageSettings.values.disconnectStream;
+    }
+
     // Holds a stream attempt while the camera is turned off, for up to CAMERA_OFF_HOLD_MS,
     // polling the switch. Returns true as soon as the camera is back on (so the caller can
     // connect right away), false if it's still off when the hold runs out. The hold is what
     // slows the rebroadcast plugin's ~5 s retry loop during a long Privacy Mode stretch.
     private async waitForCameraOn(deadline: number): Promise<boolean> {
-        while (!this.released && Date.now() < deadline) {
+        while (!this.released && !this.storageSettings.values.disconnectStream && Date.now() < deadline) {
             await new Promise<void>(resolve => {
                 const wake = () => {
                     clearTimeout(timer);
@@ -1309,9 +1381,9 @@ class KasaCamera
                 const timer = setTimeout(wake, Math.min(CAMERA_OFF_POLL_MS, Math.max(0, deadline - Date.now())));
                 this.cameraOffWaiters.add(wake);
             });
-            // Stop before calling linkie() if the device was released while parked; calling
-            // linkie() after release() would allocate a new kept-alive agent that is never closed.
-            if (this.released) return false;
+            // Stop before calling linkie() if the device was released or disconnected while parked;
+            // calling linkie() after release() would allocate a new kept-alive agent that is never closed.
+            if (this.released || this.storageSettings.values.disconnectStream) return false;
             // The switch check can take up to the LINKIE timeout; never let it run past the
             // deadline, or the hold creeps over the Video Analysis watchdog.
             const remaining = deadline - Date.now();
@@ -1323,11 +1395,24 @@ class KasaCamera
     }
 
     async getVideoStream(_options?: RequestMediaStreamOptions): Promise<MediaObject> {
-        const { ip, port, username, password } = this.storageSettings.values;
         // Any hold below counts from here, so the connect and switch checks are inside the budget.
         const holdDeadline = Date.now() + CAMERA_OFF_HOLD_MS;
         const privacyChanges = this.privacyChanges;
 
+        if (this.storageSettings.values.disconnectStream) {
+            this.setStreamStatus('disconnected');
+            if (!(await this.waitWhileStreamDisconnected(holdDeadline))) throw new StreamDisconnectedError();
+            // If we woke near the end of the hold budget, a connect that stalls in TLS while the
+            // other client is still disconnecting (up to KASA_STREAM_CONNECT_TIMEOUT_MS) could push
+            // this getVideoStream past Video Analysis's 30 s watchdog. Yield cleanly so rebroadcast
+            // retries with a fresh budget.
+            if (holdDeadline - Date.now() < KASA_STREAM_CONNECT_TIMEOUT_MS) {
+                throw new StreamDisconnectedError('Kasa camera video stream is reconnecting');
+            }
+        }
+        if (this.released) throw new Error('Kasa camera released');
+
+        const { ip, port, username, password } = this.storageSettings.values;
         if (!ip || !username || !password)
             throw new Error('Kasa camera is not configured. Set IP, username, and password.');
 
@@ -1335,6 +1420,10 @@ class KasaCamera
         // A camera turned off (Privacy Mode) parks the attempt in waitForCameraOn() rather than
         // failing at once; if it comes back on during the hold, connect again straight away.
         for (let attempt = 0; !kasa; attempt++) {
+            if (this.storageSettings.values.disconnectStream) {
+                this.setStreamStatus('disconnected');
+                throw new StreamDisconnectedError();
+            }
             try {
                 kasa = await KasaClient.connect({
                     ip,
@@ -1343,7 +1432,15 @@ class KasaCamera
                     password,
                 });
             } catch (e) {
+                if (this.storageSettings.values.disconnectStream) {
+                    this.setStreamStatus('disconnected');
+                    throw new StreamDisconnectedError();
+                }
                 const err = await this.explainStreamError(e as Error);
+                if (this.storageSettings.values.disconnectStream) {
+                    this.setStreamStatus('disconnected');
+                    throw new StreamDisconnectedError();
+                }
                 if (err instanceof CameraOffError) this.setStreamStatus('off');
                 else if (err instanceof StreamServerDownError)
                     this.setStreamStatus(
@@ -1351,9 +1448,20 @@ class KasaCamera
                         'The camera refuses video connections but still answers controls; its stream server has stopped. Press Reboot camera below.',
                     );
                 else this.setStreamStatus('down', err.message);
-                if (!(err instanceof CameraOffError) || attempt >= 1 || !(await this.waitForCameraOn(holdDeadline)))
+                if (!(err instanceof CameraOffError) || attempt >= 1 || !(await this.waitForCameraOn(holdDeadline))) {
+                    if (this.storageSettings.values.disconnectStream) {
+                        this.setStreamStatus('disconnected');
+                        throw new StreamDisconnectedError();
+                    }
                     throw err;
+                }
             }
+        }
+        if (this.storageSettings.values.disconnectStream || this.released) {
+            kasa.destroy();
+            if (this.released) throw new Error('Kasa camera released');
+            this.setStreamStatus('disconnected');
+            throw new StreamDisconnectedError();
         }
         this.setStreamStatus('active');
         if (this.streamDownSince !== undefined) {
@@ -1408,10 +1516,18 @@ class KasaCamera
         } catch (e) {
             kill.resolve();
             kasa.destroy();
+            if (this.storageSettings.values.disconnectStream) {
+                this.setStreamStatus('disconnected');
+                throw new StreamDisconnectedError();
+            }
             throw e;
         }
-        if (kill.settled || this.released) {
+        if (kill.settled || this.released || this.storageSettings.values.disconnectStream) {
             stream.kill();
+            if (this.storageSettings.values.disconnectStream) {
+                this.setStreamStatus('disconnected');
+                throw new StreamDisconnectedError();
+            }
             throw new Error('Kasa camera stream closed during startup');
         }
         kill.promise.finally(() => stream.kill());
@@ -1638,6 +1754,7 @@ class KasaCamera
         this.closeStreams();
         this.released = true;
         this.wakeCameraOffWaiters();
+        this.wakeStreamDisconnectedWaiters();
         if (this.privacyPoll) clearInterval(this.privacyPoll);
         this.privacyPoll = undefined;
         // Not stopMotionPoll(): the device is going away, so don't publish a final
@@ -1649,10 +1766,15 @@ class KasaCamera
         this.dropSnapshot();
     }
 
-    // Closes every live stream and the intercom. Each kill triggers cleanupAll inside
-    // spawnKasaStream, which destroys the kasa connection and closes the local RTSP server.
-    closeStreams(): void {
+    // Closes every live video stream without touching intercom. Each kill triggers cleanupAll
+    // inside spawnKasaStream, which destroys the kasa connection and closes the local RTSP server.
+    closeVideoStreams(): void {
         for (const kill of [...this.activeStreamKills]) kill.resolve();
+    }
+
+    // Closes every live stream and the intercom.
+    closeStreams(): void {
+        this.closeVideoStreams();
         // stopIntercom is async only because its signature is — the work it does is
         // synchronous, so fire-and-forget is fine.
         this.stopIntercom().catch(() => {});

@@ -22,7 +22,7 @@ const MAX_HEADER_BYTES = 32 * 1024;
 // scan, AP roam, transient congestion) and recover; killing the stream on every such gap
 // causes more harm than good. Half-open TCP detection is delegated to OS keepalive (see
 // setKeepAlive below) so a Wi-Fi drop without a clean FIN still gets cleaned up.
-const KASA_STREAM_CONNECT_TIMEOUT_MS = 10000;
+export const KASA_STREAM_CONNECT_TIMEOUT_MS = 10000;
 
 // Initial idle before the OS sends the first TCP keepalive probe on the streaming socket.
 // During normal streaming, frame-level data activity resets this timer so probes never
