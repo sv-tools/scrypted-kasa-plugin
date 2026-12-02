@@ -58,6 +58,11 @@ In Scrypted:
   stream is in use, but the image is a fixed 640x360. If the camera fails a snapshot or takes
   longer than about 3 s, the last good one is returned instead (for up to 10 minutes, and never
   while the camera is turned off or for an event snapshot such as a motion notification).
+- Adds a **Disconnect video stream** toggle to the camera's Settings tab (off by default).
+  Because Kasa cameras only accept one live video stream at a time, turning this on closes
+  Scrypted's stream connection and pauses reconnects so another app or system can connect
+  to the camera; controls and snapshots keep working, and turning it back off resumes video
+  immediately.
 - Adds a **Reboot camera** button to the camera's Settings tab
   (`smartlife.cam.ipcamera.system.set_reboot` over LINKIE2). Useful when the video stream
   stops — connection refused on port 19443 while the control port still answers — which
@@ -240,7 +245,9 @@ setup below.
   stalls in the TLS handshake until it times out. The snapshot endpoint on the same port isn't
   affected. Scrypted's rebroadcast (prebuffer) plugin holds that one connection
   and fans it out to HomeKit, the NVR and other clients, so keep it enabled. Another local
-  client (a second NVR, a manual `curl`) can't connect to the stream while Scrypted holds it.
+  client (a second NVR, a manual `curl`) can't connect to the stream while Scrypted holds it —
+  enable **Disconnect video stream** in the camera's Settings tab whenever you want to free
+  the stream slot for another app or test tool.
 - Auto-discovery sweeps the local /24 only. Larger subnets (e.g. /23) are skipped to
   avoid flooding.
 
