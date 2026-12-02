@@ -61,8 +61,9 @@ In Scrypted:
 - Adds a **Disconnect video stream** toggle to the camera's Settings tab (off by default).
   Because Kasa cameras only accept one live video stream at a time, turning this on closes
   Scrypted's stream connection and pauses reconnects so another app or system can connect
-  to the camera; controls and snapshots keep working, and turning it back off resumes video
-  immediately.
+  to the camera. Controls keep working (and snapshots/motion if **Snapshots from camera** /
+  **Motion events from camera** are enabled), while video-based snapshots and motion
+  detection pause until you turn it back off.
 - Adds a **Reboot camera** button to the camera's Settings tab
   (`smartlife.cam.ipcamera.system.set_reboot` over LINKIE2). Useful when the video stream
   stops — connection refused on port 19443 while the control port still answers — which

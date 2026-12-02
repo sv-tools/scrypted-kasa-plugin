@@ -33,7 +33,13 @@ import sdk, {
 import { StorageSettings } from '@scrypted/sdk/storage-settings';
 import child_process, { ChildProcess } from 'child_process';
 import { randomBytes } from 'crypto';
-import { fetchKasaSnapshot, KASA_DEFAULT_PORT, KasaClient, KasaSnapshotError } from './camera/api';
+import {
+    fetchKasaSnapshot,
+    KASA_DEFAULT_PORT,
+    KASA_STREAM_CONNECT_TIMEOUT_MS,
+    KasaClient,
+    KasaSnapshotError,
+} from './camera/api';
 import { KASA_TALK_PORT, KasaTalkSession } from './camera/intercom';
 import { KASA_LINKIE_CAMERA_OFF, KasaLinkieClient, KasaLinkieError, KasaPtzDirection } from './camera/linkie';
 import { KasaStreamHandle, registerLiveCleanup, spawnKasaStream } from './camera/stream';
@@ -144,8 +150,8 @@ class StreamServerDownError extends Error {
 // The stream error while "Disconnect video stream" is enabled so another client can use the
 // camera's single live stream slot; getVideoStream holds on it.
 class StreamDisconnectedError extends Error {
-    constructor() {
-        super('Kasa camera video stream is disconnected in Settings');
+    constructor(message = 'Kasa camera video stream is disconnected in Settings') {
+        super(message);
         // Drop the stack: it's an expected state, not a fault, and it's logged on every retry.
         this.stack = this.message;
     }
@@ -1191,6 +1197,10 @@ class KasaCamera
                 this.wakeCameraOffWaiters();
             } else {
                 this.console.log('video stream re-enabled; resuming');
+                if (this.streamStatus?.state === 'disconnected') {
+                    this.streamStatus = undefined;
+                    this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+                }
                 this.wakeStreamDisconnectedWaiters();
             }
             return;
@@ -1311,7 +1321,7 @@ class KasaCamera
             );
         }
 
-        if (this.released) return e;
+        if (this.released || this.storageSettings.values.disconnectStream) return e;
         if (
             autoReboot &&
             now - this.streamDownSince >= STREAM_DOWN_REBOOT_AFTER_MS &&
@@ -1385,19 +1395,26 @@ class KasaCamera
     }
 
     async getVideoStream(_options?: RequestMediaStreamOptions): Promise<MediaObject> {
-        const { ip, port, username, password } = this.storageSettings.values;
         // Any hold below counts from here, so the connect and switch checks are inside the budget.
         const holdDeadline = Date.now() + CAMERA_OFF_HOLD_MS;
         const privacyChanges = this.privacyChanges;
 
-        if (!ip || !username || !password)
-            throw new Error('Kasa camera is not configured. Set IP, username, and password.');
-
         if (this.storageSettings.values.disconnectStream) {
             this.setStreamStatus('disconnected');
             if (!(await this.waitWhileStreamDisconnected(holdDeadline))) throw new StreamDisconnectedError();
+            // If we woke near the end of the hold budget, a connect that stalls in TLS while the
+            // other client is still disconnecting (up to KASA_STREAM_CONNECT_TIMEOUT_MS) could push
+            // this getVideoStream past Video Analysis's 30 s watchdog. Yield cleanly so rebroadcast
+            // retries with a fresh budget.
+            if (holdDeadline - Date.now() < KASA_STREAM_CONNECT_TIMEOUT_MS) {
+                throw new StreamDisconnectedError('Kasa camera video stream is reconnecting');
+            }
         }
         if (this.released) throw new Error('Kasa camera released');
+
+        const { ip, port, username, password } = this.storageSettings.values;
+        if (!ip || !username || !password)
+            throw new Error('Kasa camera is not configured. Set IP, username, and password.');
 
         let kasa: KasaClient | undefined;
         // A camera turned off (Privacy Mode) parks the attempt in waitForCameraOn() rather than
@@ -1499,6 +1516,10 @@ class KasaCamera
         } catch (e) {
             kill.resolve();
             kasa.destroy();
+            if (this.storageSettings.values.disconnectStream) {
+                this.setStreamStatus('disconnected');
+                throw new StreamDisconnectedError();
+            }
             throw e;
         }
         if (kill.settled || this.released || this.storageSettings.values.disconnectStream) {
