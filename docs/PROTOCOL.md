@@ -10,7 +10,7 @@ Three protocol families are covered here, all implemented by this plugin:
 | Family                                                               | Devices                              | Transport                          | Auth                            |
 | -------------------------------------------------------------------- | ------------------------------------ | ---------------------------------- | ------------------------------- |
 | [Smart home (IoT)](#smart-home-devices-plugs-switches-dimmers-bulbs) | plugs, wall switches, dimmers, bulbs | TCP 9999, XOR-obfuscated JSON      | none                            |
-| [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443       | Kasa account, HTTP Basic        |
+| [Cameras](#cameras)                                                  | indoor/outdoor cameras, doorbells    | HTTPS on 19443, 18443, 10443       | Kasa account, HTTP Basic (or TPAP + TLS-PSK on 2.4.x) |
 | [Matter-era switches and plugs](#matter-era-switches-and-plugs-klap) | KS205, KS225, EP40M                  | HTTP on TCP 80, KLAP v2 or TPAP    | Kasa account or factory default |
 
 Cameras and legacy smart home devices answer the [UDP 9999 discovery](#discovery-udp-9999) probe.
@@ -31,6 +31,7 @@ The devices verified with this plugin are listed under [Tested devices](#tested-
     - [Audio-only stream](#audio-only-stream-get-httpsstreamaudiowavpcm)
     - [Talk (two-way audio)](#talk-post-httpsspeakeraudiog711block)
     - [LINKIE2 control API](#linkie2-control-api-post-datalinkie2json)
+    - [Newer camera firmware (2.4.x): TPAP and TLS-PSK](#newer-camera-firmware-24x-tpap-and-tls-psk)
 - [Matter-era switches and plugs (KLAP)](#matter-era-switches-and-plugs-klap)
 - [Tested devices](#tested-devices)
 - [References](#references)
@@ -656,6 +657,7 @@ this plugin only uses step moves and presets.
 | `-40700`, `-40706` | Missing or invalid time parameter (see motion).                                                                |
 | `-40709`           | "Other error." Returned sporadically by `vod.get_detect_event_state`; transient.                               |
 | `-41203`           | Invalid PTZ argument, or the axis is already at its end stop.                                                  |
+| `-60208`           | "user authentication information verification failed." Returned on 2.4.x when Basic auth is sent to a TPAP `:10443` endpoint. |
 
 These error codes are identical across the KC410S, KC420WS, and KD110.
 
@@ -663,6 +665,49 @@ These error codes are identical across the KC410S, KC420WS, and KD110.
 
 `relay.get_preview_snapshot` triggers a snapshot upload to TP-Link's cloud. Use the local
 [snapshot](#snapshot-get-httpsstreamsnapshotjpg) endpoint instead.
+
+### Newer camera firmware (2.4.x): TPAP and TLS-PSK
+
+Camera firmware `2.4.x` (analyzed in KD110 `2.4.0 Build 20260518` binaries and verified live on
+EC71 `2.4.3 Build 20260902`) replaces HTTP Basic auth on `:10443` with TPAP (SPAKE2+ / `stok`) and
+switches `:18443` / `:19443` to TLS-PSK. UDP 9999 discovery no longer answers on these builds.
+
+#### Control plane (`:10443` TPAP over HTTPS)
+
+- **Detection:** `POST https://<ip>:10443/` with `{"method":"login","params":{"sub_method":"discover"}}`
+  returns `tpap: {"tls":1,"dac":0,"noc":1,"pake":[2],"user_hash_type":0,...}`. Older 2.3.x cameras
+  answer the same request with HTTP `302`, so `discover` distinguishes the two cleanly. Note that
+  `tpap.port` in the `discover` reply can be out of range (observed `299160`); `get_sysinfo` reports
+  the real `tpap.port: 10443`.
+- **Legacy routes rejected:** `POST /data/LINKIE2.json` with Basic auth and `POST /data/NOAUTH.json`
+  both return HTTP `401` with `{"err_code":-60208,"err_msg":"user authentication information verification failed."}`.
+  Each camera presents its own self-signed `CN=TPRI-DEVICE` certificate on `:10443`.
+- **SPAKE2+ handshake:** Uses the same RFC 9383 NIST P-256 / AES-128-CCM exchange as
+  [TPAP on Matter-era switches and plugs](#tpap-spake2--aes-128-ccm-on-newer-firmware), over HTTPS
+  on `:10443`. On EC71 2.4.3, `pake_register` returns cipher suite `1`, `5000` iterations,
+  `aes_128_ccm`, and no `extra_crypt`.
+- **Camera credential format:** Unlike switches/plugs, `username` in `pake_register` is
+  `md5_hex("admin")` and the SPAKE2+ passcode is lowercase **`md5_hex(password)`** (with no
+  username prefix). Repeated failed logins trigger IP lockout (`tpap IP locking.`).
+- **Session requests (`/stok=<stok>/ds`):** Send standard LINKIE / `smartlife.cam.ipcamera.*` JSON
+  inside the AES-128-CCM session (e.g. `{"system":{"get_sysinfo":{}}}`). Unlike switches/plugs, the
+  **AES-128-CCM-decrypted response body is still LINKIE-encoded** (`base64(xor_encrypt(json))`) and
+  must be base64-decoded and XOR-decrypted to obtain JSON.
+
+#### Media ports (`:19443` and `:18443` TLS-PSK)
+
+- Both `media-service` (`:19443`) and `speaker` (`:18443`) refuse ordinary TLS handshakes with
+  `handshake_failure` unless PSK cipher suites are offered, in which case they select
+  **`ECDHE-PSK-AES128-CBC-SHA256`** with no identity hint.
+- In 2.4.0 firmware (`ulinkied`), the PSK is **randomly generated on the camera** and fetched over
+  the authenticated `:10443` session via **`smartlife.cam.ipcamera.system.get_media_psk`**:
+  - Returns `{"psk_id":"media_psk","psk_key":"<32-char random>","expired":<remaining_seconds>,"err_code":0}`.
+  - The camera stores `media_psk` in UCI with a **7-day (`604,800` s) TTL**; when missing or
+    expired, `get_media_psk` generates a fresh 32-character random `psk_key`, sets `psk_id` to the
+    literal `"media_psk"`, and notifies `media-service` and `speaker` via `ubus send media_update_psk`
+    to reload `mbedtls_ssl_conf_psk`.
+  - *(Note: live end-to-end streaming over TLS-PSK with `get_media_psk` — including whether HTTP
+    Basic auth is still checked inside the PSK tunnel — has not yet been verified on hardware.)*
 
 ## Matter-era switches and plugs (KLAP)
 
@@ -888,7 +933,7 @@ comes from live devices rather than from the firmware archive.
 | Pan/tilt camera               | KC410S(US)         | stream, snapshot, audio-only stream, talk, LED, camera on/off, pan/tilt, motion |
 | Outdoor camera with spotlight | KC420WS            | stream, snapshot, talk, LED, spotlight, siren, camera on/off, motion            |
 | Video doorbell                | KD110              | stream, snapshot, motion (including doorbell press as motion)                   |
-| Other cameras                 | KC200, KC401, EC71 | stream and talk                                                                 |
+| Other cameras                 | KC200, KC401, EC71 | stream and talk (EC71 on pre-2.4 fw; 2.4.3 TPAP control verified)               |
 | Energy-monitoring plug        | EP25(US)           | relay, energy monitoring, discovery                                             |
 | 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name` (also answers UDP 20002 KLAP) |
 | Energy-monitoring plug        | KP115(US) hw 1.0   | relay, energy monitoring, discovery                                             |
@@ -906,15 +951,9 @@ comes from live devices rather than from the firmware archive.
   [raymondlo84/tapo-tpap-client](https://github.com/raymondlo84/tapo-tpap-client), and
   [freeKC/tapo-v4-protocol](https://github.com/freeKC/tapo-v4-protocol).
 - Firmware analysis: the camera and KLAP findings above were verified against vendor OTA images
-  (KC410S, KC420WS, KD110, KS205, KS225, EP40M, KS230V2) in the
-  [kasa-firmware](https://github.com/svilgelm/kasa-firmware) archive—specifically `ulinkied` and
-  `libtpsocket.so` for camera endpoints and authentication, and the Ameba-Z2 images for the
-  switch/plug route table and KLAP handshake (`reports/local-auth-server-side.md`,
-  `scripts/route_table.py`, `scripts/firmware_trace.py`, `scripts/local_access_surface.py`).
-  `scripts/firmware_releases.py` and `scripts/firmware_index.py` record which vendor builds exist and
-  which ones the CDN still serves (`reports/firmware-releases.json`, `reports/firmware-index.json`),
-  and `scripts/klap_probe.py` is a stdlib handshake client plus a mock server that mirrors the
-  firmware's handshake framing.
+  (KC410S, KC420WS, KD110, KS205, KS225, EP40M, KS230V2)—specifically `ulinkied`, `libtpsocket.so`,
+  `libtpcom.so`, `media-service`, and `speaker` for camera endpoints and authentication, and the
+  Ameba-Z2 images for the switch/plug route table and KLAP handshake.
 - Source in this repository: `src/shared/cipher.ts`, `src/shared/discovery.ts`, `src/shared/klap.ts`,
   `src/shared/tpap.ts`, `src/iot/`, `src/camera/api.ts`, `src/camera/intercom.ts`,
   `src/camera/linkie.ts`, `src/camera/http.ts`.
