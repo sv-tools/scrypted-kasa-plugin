@@ -20,13 +20,13 @@ export function createKasaPskConnection(
     psk: KasaMediaPsk,
 ): tls.TLSSocket {
     const keyBuf = Buffer.from(psk.key, 'utf8');
+    // TLS-PSK authenticates both peers via the shared key without X.509 certificates.
     return tls.connect({
         host: options.host || undefined,
         port: Number(options.port),
         minVersion: 'TLSv1.2',
         maxVersion: 'TLSv1.2',
         ciphers: KASA_MEDIA_PSK_CIPHERS,
-        rejectUnauthorized: false,
         checkServerIdentity: () => undefined,
         pskCallback: () => ({ identity: psk.id, psk: keyBuf }),
     });

@@ -393,7 +393,13 @@ export class TpapClient implements SmartDeviceClient {
 
     private createAgent(): http.Agent {
         return this.useHttps
-            ? new https.Agent({ keepAlive: true, maxSockets: 1, rejectUnauthorized: false })
+            ? new https.Agent({
+                  // 2.4.x cameras drop kept-alive connections on :10443 between login steps and /ds.
+                  keepAlive: !this.cameraMode,
+                  maxSockets: 1,
+                  rejectUnauthorized: false,
+                  ...(this.cameraMode ? { ciphers: 'DEFAULT:@SECLEVEL=0' } : {}),
+              })
             : new http.Agent({ keepAlive: true, maxSockets: 1 });
     }
 
@@ -419,8 +425,6 @@ export class TpapClient implements SmartDeviceClient {
                 }
             };
 
-            // 2.4.x cameras drop kept-alive connections on :10443 between login steps and /ds
-            // requests, so use a fresh connection per request in cameraMode.
             const options: https.RequestOptions = {
                 host: this.host,
                 port: this.port,
@@ -433,13 +437,7 @@ export class TpapClient implements SmartDeviceClient {
                     Accept: '*/*',
                     Connection: this.cameraMode ? 'close' : 'keep-alive',
                 },
-                agent: this.cameraMode ? false : this.agent,
-                ...(this.useHttps
-                    ? {
-                          rejectUnauthorized: false,
-                          ...(this.cameraMode ? { ciphers: 'DEFAULT:@SECLEVEL=0' } : {}),
-                      }
-                    : {}),
+                agent: this.agent,
             };
 
             const transport = this.useHttps ? https : http;
