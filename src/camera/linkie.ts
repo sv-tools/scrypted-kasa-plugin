@@ -1,11 +1,15 @@
 import crypto from 'crypto';
 import https from 'https';
 import { xorDecryptInPlace, xorEncryptInPlace } from '../shared/cipher';
-import { kasaControlAuth, markStaleSocket, retryStaleSocketOnce } from './http';
+import { discoverCameraTpap, TpapClient } from '../shared/tpap';
+import { kasaControlAuth, KasaMediaPsk, markStaleSocket, retryStaleSocketOnce } from './http';
 
 export const KASA_LINKIE_PORT = 10443;
 const KASA_LINKIE_PATH = '/data/LINKIE2.json';
 const KASA_LINKIE_TIMEOUT_MS = 5000;
+const KASA_TPAP_TIMEOUT_MS = 10000;
+// Refresh the camera's 7-day media PSK slightly before its reported expiry.
+const MEDIA_PSK_REFRESH_MARGIN_MS = 60_000;
 // Every module this plugin calls lives under this prefix.
 const KASA_LINKIE_MODULE_PREFIX = 'smartlife.cam.ipcamera.';
 
@@ -17,6 +21,7 @@ export interface KasaLinkieOptions {
 }
 
 export interface KasaLinkieClientLogger {
+    log?: Console['log'];
     warn?: Console['warn'];
 }
 
@@ -55,14 +60,25 @@ export class KasaLinkieError extends Error {
 }
 
 export class KasaLinkieClient {
-    // One kept-alive connection per camera. Motion polling calls once a second; reusing the TLS
-    // session takes a call from ~500 ms to ~30 ms. maxSockets 1 also queues concurrent callers
-    // (a poll racing a settings probe): parallel calls to one camera occasionally drop responses.
+    // One kept-alive connection per camera for legacy LINKIE2 (2.3.x). Motion polling calls
+    // once a second; reusing the TLS session takes a call from ~500 ms to ~30 ms. maxSockets 1
+    // also queues concurrent callers (a poll racing a settings probe): parallel calls to one
+    // camera occasionally drop responses.
     private agent = new https.Agent({ keepAlive: true, maxSockets: 1 });
-    // Sent pre-emptively: the camera does not respond at all to unauthenticated requests (no
-    // 401, no anything), so waiting for a challenge would just hang. Built once; a client is
-    // replaced, not edited, when the credentials change.
+    // Sent pre-emptively: legacy LINKIE2 cameras do not respond at all to unauthenticated
+    // requests, so waiting for a challenge would just hang. Built once; a client is replaced,
+    // not edited, when the credentials change.
     private readonly auth: string;
+    // Control transport mode on :10443:
+    //   - 'legacy': 2.3.x HTTPS POST /data/LINKIE2.json with Basic auth
+    //   - 'tpap':   2.4.x HTTPS TPAP (SPAKE2+ / AES-128-CCM) on /stok=<stok>/ds
+    //   - 'auto':   starts with legacy LINKIE2 and transitions automatically to TPAP if the
+    //               camera answers HTTP 401 and confirms TPAP via read-only `discover`.
+    private mode: 'auto' | 'legacy' | 'tpap' = 'auto';
+    private tpapClient?: TpapClient;
+    private tpapDetectInFlight?: Promise<boolean>;
+    private mediaPsk?: KasaMediaPsk;
+    private mediaPskInFlight?: Promise<KasaMediaPsk>;
 
     constructor(
         public readonly options: KasaLinkieOptions,
@@ -71,17 +87,70 @@ export class KasaLinkieClient {
         this.auth = kasaControlAuth(options.username, options.password);
     }
 
-    // Closes the kept-alive connection. The socket belongs to the host Node process, so a
-    // replaced or released client would otherwise hold it open until the camera drops it.
-    destroy(): void {
-        this.agent.destroy();
+    isTpap(): boolean {
+        return this.mode === 'tpap';
     }
 
-    async call(command: Record<string, any>): Promise<any> {
-        const body = {
-            ...command,
-            context: { source: crypto.randomUUID() },
-        };
+    invalidateMediaPsk(): void {
+        this.mediaPsk = undefined;
+    }
+
+    private ensureTpapClient(): TpapClient {
+        if (!this.tpapClient) {
+            this.tpapClient = new TpapClient({
+                host: this.options.ip,
+                port: this.options.port || KASA_LINKIE_PORT,
+                username: this.options.username,
+                password: this.options.password,
+                useHttps: true,
+                cameraMode: true,
+                timeoutMs: KASA_TPAP_TIMEOUT_MS,
+            });
+        }
+        return this.tpapClient;
+    }
+
+    private switchToTpap(): void {
+        if (this.mode !== 'tpap') {
+            this.mode = 'tpap';
+            this.logger?.log?.('kasa control: using TPAP (firmware 2.4.x) on :10443');
+        }
+    }
+
+    // Confirm TPAP via read-only `discover` (no credentials sent, never counts toward lockout).
+    private detectTpap(): Promise<boolean> {
+        if (this.mode === 'tpap') return Promise.resolve(true);
+        if (!this.tpapDetectInFlight) {
+            this.tpapDetectInFlight = discoverCameraTpap(
+                this.options.ip,
+                this.options.port || KASA_LINKIE_PORT,
+                KASA_LINKIE_TIMEOUT_MS,
+            )
+                .then(info => {
+                    if (info) {
+                        this.switchToTpap();
+                        return true;
+                    }
+                    return false;
+                })
+                .finally(() => {
+                    this.tpapDetectInFlight = undefined;
+                });
+        }
+        return this.tpapDetectInFlight;
+    }
+
+    // Closes the kept-alive connection and any active TPAP session. The socket belongs to the
+    // host Node process, so a replaced or released client would otherwise hold it open until
+    // the camera drops it.
+    destroy(): void {
+        this.agent.destroy();
+        this.tpapClient?.destroy();
+        this.tpapClient = undefined;
+        this.mediaPsk = undefined;
+    }
+
+    private async callLegacy(body: Record<string, any>): Promise<any> {
         const json = JSON.stringify(body);
         // Encrypt in-place: the Buffer.from we just allocated isn't shared anywhere else.
         const encrypted = xorEncryptInPlace(Buffer.from(json, 'utf8'));
@@ -115,7 +184,9 @@ export class KasaLinkieClient {
                     res => {
                         if (res.statusCode && res.statusCode >= 400) {
                             res.resume();
-                            reject(new Error(`kasa linkie HTTP ${res.statusCode}`));
+                            const err = new Error(`kasa linkie HTTP ${res.statusCode}`);
+                            (err as any).statusCode = res.statusCode;
+                            reject(err);
                             return;
                         }
                         const chunks: Buffer[] = [];
@@ -137,6 +208,83 @@ export class KasaLinkieClient {
         // Same here: the base64-decoded buffer is freshly ours, decrypt in-place.
         const respDecrypted = xorDecryptInPlace(Buffer.from(respB64, 'base64'));
         return JSON.parse(respDecrypted.toString('utf8'));
+    }
+
+    async call(command: Record<string, any>): Promise<any> {
+        const body = {
+            ...command,
+            context: { source: crypto.randomUUID() },
+        };
+
+        if (this.mode === 'tpap') {
+            return this.ensureTpapClient().requestRaw(body);
+        }
+
+        try {
+            const resp = await this.callLegacy(body);
+            if (this.mode === 'auto') this.mode = 'legacy';
+            return resp;
+        } catch (e) {
+            // Firmware 2.4.x rejects Basic auth on /data/LINKIE2.json with HTTP 401 (-60208).
+            // Confirm via read-only TPAP discover before switching so we never waste a PAKE
+            // login attempt on a non-TPAP endpoint.
+            if ((e as any)?.statusCode === 401 && (await this.detectTpap())) {
+                return this.ensureTpapClient().requestRaw(body);
+            }
+            throw e;
+        }
+    }
+
+    // Fetches the camera's randomly-generated media TLS-PSK (7-day TTL) over TPAP (:10443)
+    // for authenticating :19443 (stream/snapshot) and :18443 (talk) on 2.4.x firmware.
+    async getMediaPsk(forceRefresh = false): Promise<KasaMediaPsk> {
+        if (
+            !forceRefresh &&
+            this.mediaPsk &&
+            (this.mediaPsk.expiresAt === 0 || Date.now() < this.mediaPsk.expiresAt - MEDIA_PSK_REFRESH_MARGIN_MS)
+        ) {
+            return this.mediaPsk;
+        }
+        if (forceRefresh) this.mediaPsk = undefined;
+        if (this.mediaPskInFlight) return this.mediaPskInFlight;
+
+        const run = (async (): Promise<KasaMediaPsk> => {
+            this.switchToTpap();
+            const v = await this.invoke('system', 'get_media_psk');
+            const id = typeof v?.psk_id === 'string' ? v.psk_id : '';
+            const key = typeof v?.psk_key === 'string' ? v.psk_key : '';
+            if (!id || !key) {
+                throw new KasaLinkieError(
+                    `system get_media_psk failed: err_code=${v?.err_code ?? 'unknown'}`,
+                    typeof v?.err_code === 'number' ? v.err_code : undefined,
+                );
+            }
+            const expiredSec = Number(v.expired);
+            const expiresAt = Number.isFinite(expiredSec) && expiredSec > 0 ? Date.now() + expiredSec * 1000 : 0;
+            const psk: KasaMediaPsk = { id, key, expiresAt };
+            this.mediaPsk = psk;
+            return psk;
+        })();
+
+        this.mediaPskInFlight = run;
+        try {
+            return await run;
+        } finally {
+            if (this.mediaPskInFlight === run) this.mediaPskInFlight = undefined;
+        }
+    }
+
+    // Top-level system.get_sysinfo works over both LINKIE2 (2.3.x) and TPAP (2.4.x) and
+    // returns model, hw_ver, sw_ver, mac/mic_mac, and dev_id/deviceId.
+    async getSysInfo(): Promise<Record<string, any> | undefined> {
+        try {
+            const r = await this.call({ system: { get_sysinfo: {} } });
+            const info = r?.system?.get_sysinfo?.system ?? r?.system?.get_sysinfo;
+            return info && typeof info === 'object' ? info : undefined;
+        } catch (e) {
+            this.logger?.warn?.('kasa linkie system get_sysinfo failed:', (e as Error).message);
+            return undefined;
+        }
     }
 
     // Calls one method of one module and returns that method's result object.

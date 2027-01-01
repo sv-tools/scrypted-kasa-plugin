@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import http from 'http';
 import https from 'https';
+import { xorDecryptInPlace } from './cipher';
 import type {
     KlapChildDeviceInfo,
     KlapCredentialCandidate,
@@ -168,10 +169,11 @@ const CIPHER_LABELS: Record<
 };
 
 // Error codes returned in plaintext JSON on /stok=.../ds when the session expired or was dropped.
-const SESSION_EXPIRED_CODES = new Set([9999, -40401, -40413, 1002, -2203]);
+// -60208 is returned by 2.4.x cameras when a TPAP session/auth check fails.
+const SESSION_EXPIRED_CODES = new Set([9999, -40401, -40413, 1002, -2203, -60208]);
 // Error codes during SPAKE2+ handshake that indicate rejected credentials or device lockout
 // (as opposed to transient busy/reboot responses).
-const TPAP_CREDENTIAL_ERROR_CODES = new Set([-2203, -2204, -1501, 1111, -1005, 1100, 1003, -40412]);
+const TPAP_CREDENTIAL_ERROR_CODES = new Set([-2203, -2204, -1501, 1111, -1005, 1100, 1003, -40412, -60208]);
 
 const DEFAULT_PASSCODE_SEED = Buffer.from('GqY5o136oa4i6VprTlMW2DpVXxmfW8', 'utf8');
 const DEFAULT_PASSCODE_SALT = Buffer.from('tp-kdf-salt-default-passcode', 'utf8');
@@ -218,12 +220,77 @@ function encodeW(w: bigint): Buffer {
     return u.length % 2 !== 0 && (u[0] & 0x80) !== 0 ? Buffer.concat([Buffer.from([0x00]), u]) : u;
 }
 
+const MD5_CRYPT_ALPHABET = './0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+
+// Standard crypt(3) "$1$" MD5-crypt, used by TPAP devices (e.g. EC71 2.4.3) that send
+// extra_crypt { type: "password_shadow", params: { passwd_id: 1, passwd_prefix: "$1$<salt>$" } }.
+export function md5Crypt(password: string, salt: string): string {
+    const pw = Buffer.from(password, 'utf8');
+    const saltBuf = Buffer.from(salt.slice(0, 8), 'utf8');
+    const md5 = (buf: Buffer) => crypto.createHash('md5').update(buf).digest();
+
+    const alt = md5(Buffer.concat([pw, saltBuf, pw]));
+    const initParts: Buffer[] = [pw, Buffer.from('$1$', 'utf8'), saltBuf];
+    let n = pw.length;
+    while (n > 16) {
+        initParts.push(alt);
+        n -= 16;
+    }
+    if (n > 0) initParts.push(alt.subarray(0, n));
+
+    n = pw.length;
+    const zeroByte = Buffer.from([0]);
+    const firstPwByte = pw.length > 0 ? pw.subarray(0, 1) : zeroByte;
+    while (n > 0) {
+        initParts.push(n & 1 ? zeroByte : firstPwByte);
+        n >>= 1;
+    }
+
+    let d = md5(Buffer.concat(initParts));
+    for (let i = 0; i < 1000; i++) {
+        const parts: Buffer[] = [i & 1 ? pw : d];
+        if (i % 3 !== 0) parts.push(saltBuf);
+        if (i % 7 !== 0) parts.push(pw);
+        parts.push(i & 1 ? d : pw);
+        d = md5(Buffer.concat(parts));
+    }
+
+    const encodeTriplet = (a: number, b: number, c: number): string => {
+        const v = (d[a] << 16) | (d[b] << 8) | d[c];
+        return (
+            MD5_CRYPT_ALPHABET[v & 63] +
+            MD5_CRYPT_ALPHABET[(v >> 6) & 63] +
+            MD5_CRYPT_ALPHABET[(v >> 12) & 63] +
+            MD5_CRYPT_ALPHABET[(v >> 18) & 63]
+        );
+    };
+
+    const encoded =
+        encodeTriplet(0, 6, 12) +
+        encodeTriplet(1, 7, 13) +
+        encodeTriplet(2, 8, 14) +
+        encodeTriplet(3, 9, 15) +
+        encodeTriplet(4, 10, 5) +
+        MD5_CRYPT_ALPHABET[d[11] & 63] +
+        MD5_CRYPT_ALPHABET[(d[11] >> 6) & 63];
+
+    return `$1$${saltBuf.toString('utf8')}$${encoded}`;
+}
+
 function buildTpapCred(extra: Record<string, any> | undefined, user: string, pw: string, mac12: string): string {
     if (!extra || !extra.type) return user ? `${user}/${pw}` : pw;
     const kind = String(extra.type).toLowerCase();
     const p = (extra.params && typeof extra.params === 'object' ? extra.params : {}) as Record<string, any>;
     if (kind === 'password_shadow') {
         const pid = Number(p.passwd_id ?? 0);
+        if (pid === 1) {
+            const prefix = String(p.passwd_prefix || '');
+            if (prefix.startsWith('$1$')) {
+                const salt = prefix.slice(3).split('$')[0].slice(0, 8);
+                return md5Crypt(pw, salt);
+            }
+            return pw;
+        }
         if (pid === 2) return sha1Hex(pw);
         if (pid === 3 && user && mac12.length === 12) {
             const mac = mac12.match(/.{2}/g)!.join(':').toUpperCase();
@@ -244,6 +311,24 @@ function buildTpapCred(extra: Record<string, any> | undefined, user: string, pw:
         }
     }
     return user ? `${user}/${pw}` : pw;
+}
+
+function extractTpapErrorCode(obj: any): number {
+    if (!obj || typeof obj !== 'object') return 0;
+    if (typeof obj.error_code === 'number') return obj.error_code;
+    if (typeof obj.err_code === 'number') return obj.err_code;
+    return 0;
+}
+
+function formatTpapErrorDetail(obj: any): string {
+    const info = obj?.error_info && typeof obj.error_info === 'object' ? obj.error_info : undefined;
+    const parts: string[] = [];
+    if (typeof obj?.err_msg === 'string' && obj.err_msg.trim()) parts.push(obj.err_msg.trim());
+    if (info) {
+        if (info.remainAttempts !== undefined) parts.push(`attempts left: ${info.remainAttempts}`);
+        if (info.lockedMinute !== undefined) parts.push(`locked minutes: ${info.lockedMinute}`);
+    }
+    return parts.length ? ` (${parts.join(', ')})` : '';
 }
 
 export interface TpapDiscoverInfo {
@@ -270,17 +355,25 @@ export interface TpapClientOptions {
     password?: string;
     useHttps?: boolean;
     timeoutMs?: number;
+    // Camera 2.4.x TPAP mode (EC70/EC71/KD110 over HTTPS :10443):
+    //   - passcode is lowercase md5_hex(password) (or md5_crypt of that for password_shadow/1),
+    //     without a username prefix;
+    //   - closes TCP connections between requests (cameras drop keep-alive sockets mid-handshake);
+    //   - ignores bogus discover ports (observed 299160 on EC71 2.4.3);
+    //   - decrypted /stok=.../ds responses may still be LINKIE-encoded (base64(xor_ab(json))).
+    cameraMode?: boolean;
 }
 
 // Persistent TPAP (SPAKE2+ + AEAD) client for a single device, implementing the exact same
 // SmartDeviceClient surface as KlapClient so all SMART plug/switch/dimmer classes can use
-// either transport transparently.
+// either transport transparently. Also supports 2.4.x camera TPAP when cameraMode is enabled.
 export class TpapClient implements SmartDeviceClient {
     private readonly host: string;
     private port: number;
     private readonly username: string;
     private readonly password: string;
     private useHttps: boolean;
+    private readonly cameraMode: boolean;
     private readonly timeoutMs: number;
     private agent: http.Agent;
     private session?: TpapSession;
@@ -292,7 +385,8 @@ export class TpapClient implements SmartDeviceClient {
         this.port = options.port || KLAP_DEFAULT_HTTP_PORT;
         this.username = options.username || '';
         this.password = options.password || '';
-        this.useHttps = !!options.useHttps && this.port === 443;
+        this.cameraMode = !!options.cameraMode;
+        this.useHttps = this.cameraMode ? options.useHttps !== false : !!options.useHttps && this.port === 443;
         this.timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
         this.agent = this.createAgent();
     }
@@ -325,6 +419,8 @@ export class TpapClient implements SmartDeviceClient {
                 }
             };
 
+            // 2.4.x cameras drop kept-alive connections on :10443 between login steps and /ds
+            // requests, so use a fresh connection per request in cameraMode.
             const options: https.RequestOptions = {
                 host: this.host,
                 port: this.port,
@@ -334,9 +430,16 @@ export class TpapClient implements SmartDeviceClient {
                     Host: this.port === 80 || this.port === 443 ? this.host : `${this.host}:${this.port}`,
                     'Content-Type': binary ? 'application/octet-stream' : 'application/json',
                     'Content-Length': body.length,
-                    Connection: 'keep-alive',
+                    Accept: '*/*',
+                    Connection: this.cameraMode ? 'close' : 'keep-alive',
                 },
-                agent: this.agent,
+                agent: this.cameraMode ? false : this.agent,
+                ...(this.useHttps
+                    ? {
+                          rejectUnauthorized: false,
+                          ...(this.cameraMode ? { ciphers: 'DEFAULT:@SECLEVEL=0' } : {}),
+                      }
+                    : {}),
             };
 
             const transport = this.useHttps ? https : http;
@@ -373,6 +476,28 @@ export class TpapClient implements SmartDeviceClient {
     private async postJson(path: string, payload: Record<string, any>): Promise<any> {
         const res = await this.httpPost(path, Buffer.from(JSON.stringify(payload), 'utf8'), false);
         if (res.statusCode !== 200) {
+            // 2.4.x cameras may return HTTP 401 with a JSON error body containing err_code and
+            // lockout error_info; surface that cleanly so handshake() latches credential failures.
+            if (res.body.length > 0 && res.body[0] === 0x7b) {
+                try {
+                    const parsed = JSON.parse(res.body.toString('utf8'));
+                    const code = extractTpapErrorCode(parsed);
+                    if (code !== 0 || parsed?.error_info) {
+                        const detail = formatTpapErrorDetail(parsed);
+                        if (TPAP_CREDENTIAL_ERROR_CODES.has(code) || parsed?.error_info) {
+                            throw new KlapAuthError(
+                                `TPAP ${path} failed: HTTP ${res.statusCode}, error ${code}${detail}`,
+                            );
+                        }
+                        throw new KlapProtocolError(
+                            code,
+                            `TPAP ${path} failed: HTTP ${res.statusCode}, error ${code}${detail}`,
+                        );
+                    }
+                } catch (e) {
+                    if (e instanceof KlapAuthError || e instanceof KlapProtocolError) throw e;
+                }
+            }
             throw new Error(`TPAP ${path} failed: HTTP ${res.statusCode}`);
         }
         return JSON.parse(res.body.toString('utf8'));
@@ -380,69 +505,89 @@ export class TpapClient implements SmartDeviceClient {
 
     async discoverInfo(): Promise<TpapDiscoverInfo> {
         const resp = await this.postJson('/', { method: 'login', params: { sub_method: 'discover' } });
-        if (resp?.error_code) {
-            throw new KlapProtocolError(resp.error_code, `TPAP discover failed (error_code=${resp.error_code})`);
+        const errCode = extractTpapErrorCode(resp);
+        if (errCode) {
+            throw new KlapProtocolError(errCode, `TPAP discover failed (error_code=${errCode})`);
         }
         const r = resp?.result || {};
         const tpap = r.tpap && typeof r.tpap === 'object' ? r.tpap : {};
         const pake = Array.isArray(tpap.pake) ? tpap.pake.map(Number).filter(Number.isFinite) : [];
+        const rawPort = Number(tpap.port);
+        // EC71 2.4.3 reports an out-of-range port (e.g. 299160) in discover; ignore invalid values.
+        const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : this.port;
         return {
             mac: String(r.mac || '').replace(/[:-]/g, ''),
             pake,
             tls: Number(tpap.tls ?? 0),
-            port: Number(tpap.port || this.port),
+            port,
             userHashType: Number(tpap.user_hash_type ?? r.user_hash_type ?? 0),
         };
     }
 
     private async handshake(): Promise<TpapSession> {
         const info = await this.discoverInfo();
-        // Switch transport/port if the device's discover reply specifies a different TPAP port.
-        const wantHttps = info.tls !== 0;
-        if (info.port !== this.port || wantHttps !== this.useHttps) {
-            this.port = info.port;
-            this.useHttps = wantHttps;
-            this.agent.destroy();
-            this.agent = this.createAgent();
+        // Switch transport/port if a non-camera device's discover reply specifies a different port.
+        if (!this.cameraMode) {
+            const wantHttps = info.tls !== 0;
+            if (info.port !== this.port || wantHttps !== this.useHttps) {
+                this.port = info.port;
+                this.useHttps = wantHttps;
+                this.agent.destroy();
+                this.agent = this.createAgent();
+            }
         }
 
-        const ptype = info.pake.includes(0)
-            ? 'default_userpw'
-            : info.pake.includes(2)
-              ? 'userpw'
-              : info.pake.includes(3)
-                ? 'shared_token'
-                : 'default_userpw';
+        const ptype = this.cameraMode
+            ? info.pake.includes(2)
+                ? 'userpw'
+                : info.pake.includes(3)
+                  ? 'shared_token'
+                  : 'userpw'
+            : info.pake.includes(0)
+              ? 'default_userpw'
+              : info.pake.includes(2)
+                ? 'userpw'
+                : info.pake.includes(3)
+                  ? 'shared_token'
+                  : 'default_userpw';
 
         // Validate required credentials before sending pake_register so a missing password
         // never contacts the device or risks counting toward the 15-attempt PAKE lockout.
-        if (ptype === 'userpw' && (!this.username || !this.password)) {
-            throw new KlapAuthError('TPAP userpw requires Kasa account email and password');
-        }
-        if (ptype === 'shared_token' && !this.password) {
-            throw new KlapAuthError('TPAP shared_token requires password');
+        if (this.cameraMode) {
+            if (!this.password) throw new KlapAuthError('TPAP camera login requires Kasa account password');
+        } else {
+            if (ptype === 'userpw' && (!this.username || !this.password)) {
+                throw new KlapAuthError('TPAP userpw requires Kasa account email and password');
+            }
+            if (ptype === 'shared_token' && !this.password) {
+                throw new KlapAuthError('TPAP shared_token requires password');
+            }
         }
 
         const userRand = crypto.randomBytes(32);
         const loginUser = info.userHashType === 1 ? sha256HexUpper('admin') : md5Hex('admin');
 
+        const regParams: Record<string, any> = {
+            sub_method: 'pake_register',
+            username: loginUser,
+            user_random: userRand.toString('base64'),
+            cipher_suites: [1],
+            encryption: ['aes_128_ccm', 'chacha20_poly1305', 'aes_256_ccm'],
+            passcode_type: ptype,
+        };
+        if (!this.cameraMode) regParams.stok = null;
+
         const reg = await this.postJson('/', {
             method: 'login',
-            params: {
-                sub_method: 'pake_register',
-                username: loginUser,
-                user_random: userRand.toString('base64'),
-                cipher_suites: [1],
-                encryption: ['aes_128_ccm', 'chacha20_poly1305', 'aes_256_ccm'],
-                passcode_type: ptype,
-                stok: null,
-            },
+            params: regParams,
         });
-        if (reg?.error_code) {
-            if (TPAP_CREDENTIAL_ERROR_CODES.has(reg.error_code)) {
-                throw new KlapAuthError(`TPAP pake_register failed: error_code=${reg.error_code}`);
+        const regErr = extractTpapErrorCode(reg);
+        if (regErr) {
+            const detail = formatTpapErrorDetail(reg);
+            if (TPAP_CREDENTIAL_ERROR_CODES.has(regErr) || reg?.error_info) {
+                throw new KlapAuthError(`TPAP pake_register failed: error_code=${regErr}${detail}`);
             }
-            throw new KlapProtocolError(reg.error_code, `TPAP pake_register failed: error_code=${reg.error_code}`);
+            throw new KlapProtocolError(regErr, `TPAP pake_register failed: error_code=${regErr}${detail}`);
         }
         const r = reg?.result || {};
         const iters = Number(r.iterations || 10000);
@@ -461,7 +606,11 @@ export class TpapClient implements SmartDeviceClient {
         const dlen = hashAlg === 'sha512' ? 64 : 32;
 
         let cred: string;
-        if (ptype === 'default_userpw') {
+        if (this.cameraMode) {
+            // Camera SPAKE2+ passcode is lowercase md5_hex(password) with no username prefix
+            // (or md5_crypt of that when extra_crypt specifies password_shadow passwd_id=1).
+            cred = buildTpapCred(r.extra_crypt, '', md5Hex(this.password), info.mac);
+        } else if (ptype === 'default_userpw') {
             cred = deriveTpapDefaultPasscode(info.mac);
         } else if (ptype === 'shared_token') {
             cred = md5Hex(this.password);
@@ -521,11 +670,13 @@ export class TpapClient implements SmartDeviceClient {
                 user_confirm: uConf.toString('base64'),
             },
         });
-        if (share?.error_code) {
-            if (TPAP_CREDENTIAL_ERROR_CODES.has(share.error_code)) {
-                throw new KlapAuthError(`TPAP pake_share failed: error_code=${share.error_code}`);
+        const shareErr = extractTpapErrorCode(share);
+        if (shareErr) {
+            const detail = formatTpapErrorDetail(share);
+            if (this.cameraMode || TPAP_CREDENTIAL_ERROR_CODES.has(shareErr) || share?.error_info) {
+                throw new KlapAuthError(`TPAP pake_share failed: error_code=${shareErr}${detail}`);
             }
-            throw new KlapProtocolError(share.error_code, `TPAP pake_share failed: error_code=${share.error_code}`);
+            throw new KlapProtocolError(shareErr, `TPAP pake_share failed: error_code=${shareErr}${detail}`);
         }
         const s = share?.result || {};
         const devConf = Buffer.from(String(s.dev_confirm || ''), 'base64');
@@ -626,9 +777,9 @@ export class TpapClient implements SmartDeviceClient {
             this.session = undefined;
             throw e;
         }
-        if (res.statusCode === 403) {
+        if (res.statusCode === 401 || res.statusCode === 403) {
             this.session = undefined;
-            const err = new Error('TPAP session expired (HTTP 403)');
+            const err = new Error(`TPAP session expired (HTTP ${res.statusCode})`);
             (err as any).tpapRetryable = true;
             throw err;
         }
@@ -639,13 +790,14 @@ export class TpapClient implements SmartDeviceClient {
         // Plaintext JSON reply on /ds indicates the device refused decryption (expired/dropped
         // session). An encrypted binary reply's leading 4-byte sequence number can also start
         // with 0x7b ('{'), so only treat the body as a plaintext refusal when it parses as JSON
-        // containing a numeric error_code; otherwise proceed with AEAD decryption.
+        // containing a numeric error_code or err_code; otherwise proceed with AEAD decryption.
         if (res.body.length > 0 && res.body[0] === 0x7b) {
             let code: number | undefined;
             try {
                 const parsed = JSON.parse(res.body.toString('utf8'));
-                if (parsed && typeof parsed === 'object' && typeof parsed.error_code === 'number') {
-                    code = parsed.error_code;
+                if (parsed && typeof parsed === 'object') {
+                    if (typeof parsed.error_code === 'number') code = parsed.error_code;
+                    else if (typeof parsed.err_code === 'number') code = parsed.err_code;
                 }
             } catch {}
             if (code !== undefined) {
@@ -667,15 +819,23 @@ export class TpapClient implements SmartDeviceClient {
             (e as any).tpapRetryable = true;
             throw e;
         }
-        const json = JSON.parse(decrypted.toString('utf8'));
-        if (typeof json?.error_code === 'number' && json.error_code !== 0) {
-            if (SESSION_EXPIRED_CODES.has(json.error_code)) {
+        let jsonText = decrypted.toString('utf8').trim();
+        if (this.cameraMode && !jsonText.startsWith('{')) {
+            // 2.4.x camera /stok=.../ds replies remain LINKIE-encoded (base64(xor_ab(json)))
+            // inside the AES-128-CCM payload.
+            const decoded = xorDecryptInPlace(Buffer.from(jsonText, 'base64')).toString('utf8');
+            if (decoded.startsWith('{')) jsonText = decoded;
+        }
+        const json = JSON.parse(jsonText);
+        const topErr = extractTpapErrorCode(json);
+        if (topErr !== 0) {
+            if (SESSION_EXPIRED_CODES.has(topErr)) {
                 this.session = undefined;
-                const err = new Error(`TPAP session expired (error_code=${json.error_code})`);
+                const err = new Error(`TPAP session expired (error_code=${topErr})`);
                 (err as any).tpapRetryable = true;
                 throw err;
             }
-            throw new KlapProtocolError(json.error_code);
+            throw new KlapProtocolError(topErr);
         }
         return json;
     }
@@ -686,9 +846,7 @@ export class TpapClient implements SmartDeviceClient {
         return run;
     }
 
-    request(command: Record<string, any>): Promise<any> {
-        const payload = command.params === undefined ? { ...command, params: {} } : command;
-        const plaintext = Buffer.from(JSON.stringify(payload), 'utf8');
+    private sendQueued(plaintext: Buffer): Promise<any> {
         return this.enqueue(async () => {
             const hadSession = !!this.session;
             try {
@@ -702,6 +860,17 @@ export class TpapClient implements SmartDeviceClient {
                 return this.sendOnce(plaintext);
             }
         });
+    }
+
+    request(command: Record<string, any>): Promise<any> {
+        const payload = command.params === undefined ? { ...command, params: {} } : command;
+        return this.sendQueued(Buffer.from(JSON.stringify(payload), 'utf8'));
+    }
+
+    // Sends a raw JSON payload inside /stok=.../ds without adding a SMART `params` wrapper.
+    // Used by 2.4.x cameras for LINKIE-style `{ "smartlife.cam.ipcamera.<mod>": { ... } }` calls.
+    requestRaw(command: Record<string, any>): Promise<any> {
+        return this.sendQueued(Buffer.from(JSON.stringify(command), 'utf8'));
     }
 
     async getDeviceInfo(): Promise<KlapDeviceInfo> {
@@ -785,6 +954,27 @@ export class TpapClient implements SmartDeviceClient {
         if (typeof innerCode === 'number' && innerCode !== 0) {
             throw new KlapProtocolError(innerCode);
         }
+    }
+}
+
+// Read-only probe for 2.4.x camera TPAP on HTTPS :10443. Sends no credentials and never
+// counts toward PAKE lockout. Returns discovery metadata when the host answers with a
+// `result.tpap` object, or undefined otherwise (e.g. HTTP 302 on 2.3.x cameras).
+export async function discoverCameraTpap(
+    host: string,
+    port: number = 10443,
+    timeoutMs: number = 2500,
+): Promise<TpapDiscoverInfo | undefined> {
+    const client = new TpapClient({ host, port, useHttps: true, cameraMode: true, timeoutMs });
+    try {
+        const info = await client.discoverInfo();
+        // A valid TPAP camera advertises at least one PAKE mode or TLS flag.
+        if (!info.pake.length && !info.tls) return undefined;
+        return info;
+    } catch {
+        return undefined;
+    } finally {
+        client.destroy();
     }
 }
 
