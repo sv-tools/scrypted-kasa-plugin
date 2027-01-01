@@ -40,6 +40,7 @@ import {
     KasaClient,
     KasaSnapshotError,
 } from './camera/api';
+import { isTlsHandshakeFailure, isTlsPskError, KasaMediaPsk } from './camera/http';
 import { KASA_TALK_PORT, KasaTalkSession } from './camera/intercom';
 import { KASA_LINKIE_CAMERA_OFF, KasaLinkieClient, KasaLinkieError, KasaPtzDirection } from './camera/linkie';
 import { KasaStreamHandle, registerLiveCleanup, spawnKasaStream } from './camera/stream';
@@ -49,7 +50,7 @@ import { isKlapChildNativeId, KasaKlapDevice, KasaKlapDimmer, KasaKlapPlug, Kasa
 import { KasaPlug } from './iot/plug';
 import { KASA_IOT_PORT } from './iot/protocol';
 import { KasaSwitch } from './iot/switch';
-import { discoverKasa, KasaDiscoveredDevice } from './shared/discovery';
+import { discoverKasa, discoverTpapCameras, KasaDiscoveredDevice, TpapDiscoveredCamera } from './shared/discovery';
 import {
     discoverKlapDevices,
     formatKlapProbeLog,
@@ -861,6 +862,37 @@ class KasaCamera
         this.snapshotEndpoint = endpoint;
     }
 
+    // Opens a media connection (:19443 stream/snapshot or :18443 talk) using standard TLS on
+    // 2.3.x cameras and TLS-PSK on 2.4.x cameras. If the camera hasn't been identified as TPAP
+    // yet and rejects standard TLS with Alert 40 (handshake_failure), fetches the media PSK over
+    // TPAP (:10443) and retries. If a cached PSK is stale (bad_record_mac / unknown_psk_identity),
+    // refreshes the PSK once and retries.
+    private async withMediaPsk<T>(connect: (psk?: KasaMediaPsk) => Promise<T>): Promise<T> {
+        const linkie = this.linkie();
+        const connectWithPsk = async (): Promise<T> => {
+            const psk = await linkie.getMediaPsk(false);
+            try {
+                return await connect(psk);
+            } catch (e) {
+                if (!isTlsPskError(e)) throw e;
+                this.console.log('camera media TLS-PSK rejected; refreshing media PSK');
+                linkie.invalidateMediaPsk();
+                const fresh = await linkie.getMediaPsk(true);
+                return connect(fresh);
+            }
+        };
+
+        if (linkie.isTpap()) return connectWithPsk();
+
+        try {
+            return await connect(undefined);
+        } catch (e) {
+            if (!isTlsHandshakeFailure(e)) throw e;
+            this.console.log('camera media port requires TLS-PSK (firmware 2.4.x); fetching media PSK via TPAP');
+            return connectWithPsk();
+        }
+    }
+
     // One request at a time: concurrent callers (HomeKit asks for several sizes at once) share
     // it, and a request that outlived its caller's wait still refreshes the kept snapshot.
     // `share` is false for an event request, which must not get a picture that a request
@@ -869,7 +901,7 @@ class KasaCamera
         const generation = this.snapshotGeneration;
         if (share && this.snapshotFlight?.generation === generation) return this.snapshotFlight.promise;
         const { ip, port, username, password } = this.storageSettings.values;
-        const promise = fetchKasaSnapshot({ ip, port, username, password })
+        const promise = this.withMediaPsk(psk => fetchKasaSnapshot({ ip, port, username, password, psk }))
             .then(
                 jpeg => {
                     if (generation === this.snapshotGeneration) this.lastSnapshot = { jpeg, at: Date.now() };
@@ -1041,6 +1073,44 @@ class KasaCamera
             const off = privacyChanges === this.privacyChanges ? cameraEnabled === 'off' : this.lastPrivacySet;
             this.updatePrivacyState(off, privacyModeAdded);
         }
+
+        // Populate device metadata (model, hw_ver, firmware, MAC, serial) from system.get_sysinfo
+        // when missing — covers manually-added cameras and 2.4.x TPAP cameras that don't answer
+        // UDP 9999 discovery.
+        const existingInfo = deviceManager.getDeviceState(this.nativeId)?.info || {};
+        if (
+            !this.released &&
+            (!existingInfo.model ||
+                !existingInfo.mac ||
+                !existingInfo.firmware ||
+                !existingInfo.version ||
+                !existingInfo.serialNumber)
+        ) {
+            const sys = await linkie.getSysInfo();
+            if (sys && !this.released) {
+                const pick = (v: unknown, fallback?: string): string | undefined =>
+                    typeof v === 'string' && v.trim() ? v.trim() : fallback;
+                const newInfo = {
+                    ...existingInfo,
+                    manufacturer: KASA_MANUFACTURER,
+                    model: pick(sys.model, existingInfo.model),
+                    version: pick(sys.hw_ver, existingInfo.version),
+                    firmware: pick(sys.sw_ver, existingInfo.firmware),
+                    mac: pick(sys.mic_mac ?? sys.mac, existingInfo.mac),
+                    serialNumber: pick(sys.dev_id ?? sys.deviceId, existingInfo.serialNumber),
+                    ip: ip || existingInfo.ip,
+                };
+                if (
+                    newInfo.model !== existingInfo.model ||
+                    newInfo.version !== existingInfo.version ||
+                    newInfo.firmware !== existingInfo.firmware ||
+                    newInfo.mac !== existingInfo.mac ||
+                    newInfo.serialNumber !== existingInfo.serialNumber
+                ) {
+                    await republishDevice(this.nativeId, { info: newInfo });
+                }
+            }
+        }
     }
 
     async getDevice(nativeId: string): Promise<any> {
@@ -1145,6 +1215,7 @@ class KasaCamera
         const { ip, port } = this.storageSettings.values;
         const ipLine = ip || info.ip || '?';
         const streamPort = port || KASA_DEFAULT_PORT;
+        const isTpap = !!this.cachedLinkie?.client.isTpap();
         return [
             `# ${this.name || 'Kasa Camera'}`,
             '',
@@ -1159,6 +1230,7 @@ class KasaCamera
                 ['MAC', formatKasaMac(info.mac)],
                 ['IP', ipLine],
                 ['Stream port', String(streamPort)],
+                ['Protocol', isTpap ? 'TPAP + TLS-PSK (2.4.x)' : 'LINKIE2 + HTTPS'],
             ]),
             '```',
             '',
@@ -1170,10 +1242,13 @@ class KasaCamera
             '',
             '```',
             renderKv([
-                ['Stream', `https://${ipLine}:${streamPort}/https/stream/mixed`],
-                ['Snapshot', `https://${ipLine}:${streamPort}/https/stream/snapshot.jpg`],
-                ['Talk', `https://${ipLine}:${KASA_TALK_PORT}/https/speaker/audio/g711block`],
-                ['Control', `https://${ipLine}:10443/data/LINKIE2.json`],
+                ['Stream', `https://${ipLine}:${streamPort}/https/stream/mixed${isTpap ? ' (TLS-PSK)' : ''}`],
+                ['Snapshot', `https://${ipLine}:${streamPort}/https/stream/snapshot.jpg${isTpap ? ' (TLS-PSK)' : ''}`],
+                [
+                    'Talk',
+                    `https://${ipLine}:${KASA_TALK_PORT}/https/speaker/audio/g711block${isTpap ? ' (TLS-PSK)' : ''}`,
+                ],
+                ['Control', isTpap ? `https://${ipLine}:10443/ (TPAP)` : `https://${ipLine}:10443/data/LINKIE2.json`],
             ]),
             '```',
         ].join('\n');
@@ -1425,12 +1500,15 @@ class KasaCamera
                 throw new StreamDisconnectedError();
             }
             try {
-                kasa = await KasaClient.connect({
-                    ip,
-                    port,
-                    username,
-                    password,
-                });
+                kasa = await this.withMediaPsk(psk =>
+                    KasaClient.connect({
+                        ip,
+                        port,
+                        username,
+                        password,
+                        psk,
+                    }),
+                );
             } catch (e) {
                 if (this.storageSettings.values.disconnectStream) {
                     this.setStreamStatus('disconnected');
@@ -1564,26 +1642,28 @@ class KasaCamera
         const ffmpegPath = await mediaManager.getFFmpegPath();
         if (generation !== this.intercomGeneration || this.released) return;
 
-        const session = new KasaTalkSession({
-            ip,
-            port: KASA_TALK_PORT,
-            username,
-            password,
-            console: this.console,
+        const session = await this.withMediaPsk(async psk => {
+            const candidate = new KasaTalkSession({
+                ip,
+                port: KASA_TALK_PORT,
+                username,
+                password,
+                psk,
+                console: this.console,
+            });
+            try {
+                await candidate.start();
+                return candidate;
+            } catch (e) {
+                candidate.close();
+                throw e;
+            }
         });
-        this.intercomSession = session;
-        try {
-            await session.start();
-        } catch (e) {
-            session.close();
-            if (this.intercomSession === session) this.intercomSession = undefined;
-            throw e;
-        }
         if (generation !== this.intercomGeneration || this.released) {
             session.close();
-            if (this.intercomSession === session) this.intercomSession = undefined;
             return;
         }
+        this.intercomSession = session;
 
         // ffmpeg transcodes whatever audio Scrypted hands us (Opus/AAC/PCM/...) into raw
         // 8 kHz mono G.711 µ-law on stdout, which we chunk into 20 ms blocks and write
@@ -1792,6 +1872,11 @@ interface KlapDiscoveryEntry {
     timeout: NodeJS.Timeout;
 }
 
+interface TpapCameraDiscoveryEntry {
+    camera: TpapDiscoveredCamera;
+    timeout: NodeJS.Timeout;
+}
+
 // Kasa reports the hardware revision as sysinfo.hw_ver ("1.0", "2.0", ...). It is published
 // as DeviceInformation.version, which HomeKit surfaces as Hardware Revision.
 function sysinfoHwVer(device: KasaDiscoveredDevice): string | undefined {
@@ -1825,6 +1910,7 @@ class KasaPlugin
     private pendingKasaClass = new Map<string, KasaDeviceClass>();
     discoveredDevices = new Map<string, KasaDiscoveryEntry>();
     discoveredKlapDevices = new Map<string, KlapDiscoveryEntry>();
+    discoveredTpapCameras = new Map<string, TpapCameraDiscoveryEntry>();
     // Latest UDP/20002 discovery + KLAP probe results, surfaced on the plugin Readme tab.
     private lastKlapReports: KlapProbeReport[] = [];
     // In-flight scan so concurrent scan=true calls share one network round-trip instead of
@@ -1999,6 +2085,9 @@ class KasaPlugin
                 if (dev instanceof KasaKlapDevice && dev.isAuthBlocked()) {
                     dev.resetClient();
                     dev.refreshState().catch(() => {});
+                } else if (dev instanceof KasaCamera) {
+                    // 2.4.x cameras do not answer UDP 9999; refresh their metadata over :10443.
+                    dev.refreshChildDevices().catch(() => {});
                 }
                 missing.push(state.name || nativeId);
                 continue;
@@ -2378,10 +2467,12 @@ class KasaPlugin
         const out: DiscoveredDevice[] = [];
         const listedLegacyIds = new Set<string>();
         const listedLegacyMacs = new Set<string>();
+        const listedLegacyIps = new Set<string>();
         for (const { device } of this.discoveredDevices.values()) {
             const cls = classifyKasa(device);
             if (!cls) continue;
             listedLegacyIds.add(device.deviceId);
+            listedLegacyIps.add(device.address);
             const macKey = normalizeMac(device.mac);
             if (macKey) listedLegacyMacs.add(macKey);
             out.push(this.buildDiscoveredDevice(device, cls, rooms, defaults));
@@ -2398,7 +2489,54 @@ class KasaPlugin
             }
             out.push(this.buildDiscoveredKlapDevice(entry.report, rooms, defaults));
         }
+        for (const [nativeId, entry] of [...this.discoveredTpapCameras.entries()]) {
+            const macKey = normalizeMac(entry.camera.mac);
+            if (listedLegacyIps.has(entry.camera.address) || (macKey && listedLegacyMacs.has(macKey))) {
+                clearTimeout(entry.timeout);
+                this.discoveredTpapCameras.delete(nativeId);
+                continue;
+            }
+            out.push(this.buildDiscoveredTpapCamera(nativeId, entry.camera, rooms, defaults));
+        }
         return out;
+    }
+
+    private buildDiscoveredTpapCamera(
+        nativeId: string,
+        camera: TpapDiscoveredCamera,
+        rooms: string[],
+        defaults: { username: string; password: string },
+    ): DiscoveredDevice {
+        const fallbackName = `Kasa Camera (${camera.address})`;
+        return {
+            nativeId,
+            name: fallbackName,
+            description: `Kasa Camera @ ${camera.address} (TPAP / firmware 2.4.x)`,
+            type: ScryptedDeviceType.Camera,
+            interfaces: [...CAMERA_INTERFACES],
+            info: {
+                manufacturer: KASA_MANUFACTURER,
+                mac: camera.mac || undefined,
+                ip: camera.address,
+            },
+            settings: [
+                { key: 'name', title: 'Name', value: fallbackName },
+                {
+                    key: 'room',
+                    title: 'Room',
+                    placeholder: 'Optional, e.g. Living Room',
+                    choices: rooms,
+                    combobox: true,
+                },
+                {
+                    key: 'username',
+                    title: 'Username (Kasa Email)',
+                    placeholder: 'user@example.com',
+                    value: defaults.username,
+                },
+                { key: 'password', title: 'Password (Kasa Account)', type: 'password', value: defaults.password },
+            ],
+        };
     }
 
     private buildDiscoveredDevice(
@@ -2526,11 +2664,35 @@ class KasaPlugin
         };
     }
 
-    // Single-pass UDP discovery: run legacy UDP/9999 and Matter-era UDP/20002 (KLAP) sweeps in
-    // parallel (~2.5 s total), then probe KLAP responders for credentials and device info.
+    // Single-pass discovery: run legacy UDP/9999, Matter-era UDP/20002 (KLAP/TPAP), and
+    // 2.4.x camera TCP/10443 TPAP sweeps in parallel (~2.5 s total), then probe KLAP responders.
     private async runScan(): Promise<void> {
         try {
-            const [udpResults, klapResults] = await Promise.all([
+            const existingNativeIds = new Set(deviceManager.getNativeIds());
+            const existingMacs = new Set<string>();
+            // Only fall back to IP matching for adopted devices that don't have a MAC recorded
+            // yet (e.g. a freshly manually-added device before its first poll), so DHCP IP reuse
+            // can never hide a new device behind an older adopted device whose MAC is known.
+            const existingIpsWithoutMac = new Set<string>();
+            const existingCameraIps = new Set<string>();
+            for (const nativeId of existingNativeIds) {
+                if (!nativeId || isPluginChildNativeId(nativeId)) continue;
+                const state = deviceManager.getDeviceState(nativeId);
+                const storage = deviceManager.getDeviceStorage(nativeId);
+                const kasaClass = storage?.getItem('kasaClass') || '';
+                const ip = (storage?.getItem('ip') || state?.info?.ip || '').trim();
+                if (kasaClass === 'camera' || state?.type === ScryptedDeviceType.Camera) {
+                    if (ip) existingCameraIps.add(ip);
+                }
+                const macKey = normalizeMac(state?.info?.mac);
+                if (macKey) {
+                    existingMacs.add(macKey);
+                } else if (kasaClass.startsWith('klap-')) {
+                    if (ip) existingIpsWithoutMac.add(ip);
+                }
+            }
+
+            const [udpResults, klapResults, tpapCameraResults] = await Promise.all([
                 discoverKasa(2500, this.console).catch(e => {
                     this.console.error('kasa udp discovery failed', e);
                     return [] as KasaDiscoveredDevice[];
@@ -2539,35 +2701,20 @@ class KasaPlugin
                     this.console.error('kasa klap discovery failed', e);
                     return [] as KlapDiscoveredDevice[];
                 }),
+                discoverTpapCameras(existingCameraIps, this.console).catch(e => {
+                    this.console.error('kasa tpap camera discovery failed', e);
+                    return [] as TpapDiscoveredCamera[];
+                }),
             ]);
 
             const skipped: string[] = [];
             const classCounts: Record<string, number> = {};
             let alreadyAdopted = 0;
-            const existingNativeIds = new Set(deviceManager.getNativeIds());
-            const existingMacs = new Set<string>();
-            // Only fall back to IP matching for adopted devices that don't have a MAC recorded
-            // yet (e.g. a freshly manually-added device before its first poll), so DHCP IP reuse
-            // can never hide a new device behind an older adopted device whose MAC is known.
-            const existingIpsWithoutMac = new Set<string>();
-            for (const nativeId of existingNativeIds) {
-                if (!nativeId || isPluginChildNativeId(nativeId)) continue;
-                const state = deviceManager.getDeviceState(nativeId);
-                const macKey = normalizeMac(state?.info?.mac);
-                if (macKey) {
-                    existingMacs.add(macKey);
-                } else {
-                    const storage = deviceManager.getDeviceStorage(nativeId);
-                    const kasaClass = storage?.getItem('kasaClass') || '';
-                    if (kasaClass.startsWith('klap-')) {
-                        const ip = storage?.getItem('ip') || state?.info?.ip;
-                        if (ip) existingIpsWithoutMac.add(ip.trim());
-                    }
-                }
-            }
 
             const legacyMacs = new Set<string>();
+            const legacyIps = new Set<string>();
             for (const d of udpResults) {
+                legacyIps.add(d.address);
                 const macKey = normalizeMac(d.mac);
                 if (macKey) legacyMacs.add(macKey);
                 if (existingNativeIds.has(d.deviceId) || (macKey && existingMacs.has(macKey))) {
@@ -2583,7 +2730,21 @@ class KasaPlugin
                 this.upsertDiscovered(d.deviceId, d);
             }
 
+            let tpapCamNew = 0;
+            for (const cam of tpapCameraResults) {
+                if (legacyIps.has(cam.address) || existingCameraIps.has(cam.address)) continue;
+                const macKey = normalizeMac(cam.mac);
+                const nativeId = macKey ? `tpap-cam-${macKey}` : `tpap-cam-${cam.address.replace(/\./g, '-')}`;
+                if (existingNativeIds.has(nativeId) || (macKey && existingMacs.has(macKey))) {
+                    alreadyAdopted++;
+                    continue;
+                }
+                tpapCamNew++;
+                this.upsertDiscoveredTpapCamera(nativeId, cam);
+            }
+
             const summaryParts = Object.entries(classCounts).map(([k, v]) => `${v} new ${k}(s)`);
+            if (tpapCamNew) summaryParts.push(`${tpapCamNew} new 2.4.x TPAP camera(s)`);
             if (alreadyAdopted) summaryParts.push(`${alreadyAdopted} already adopted`);
             const summary = summaryParts.join(', ') || '0 supported devices';
             this.console.log(
@@ -2736,6 +2897,14 @@ class KasaPlugin
         this.discoveredKlapDevices.set(deviceId, { report, timeout });
     }
 
+    private upsertDiscoveredTpapCamera(nativeId: string, camera: TpapDiscoveredCamera) {
+        const existing = this.discoveredTpapCameras.get(nativeId);
+        if (existing) clearTimeout(existing.timeout);
+        const timeout = setTimeout(() => this.discoveredTpapCameras.delete(nativeId), 5 * 60 * 1000);
+        timeout.unref?.();
+        this.discoveredTpapCameras.set(nativeId, { camera, timeout });
+    }
+
     async adoptDevice(adopt: AdoptDevice): Promise<string> {
         // ScryptedNativeId is `string | undefined`; the AdoptDevice flow always passes
         // a real id (it came from a DiscoveredDevice we ourselves emitted), but TS6
@@ -2748,6 +2917,15 @@ class KasaPlugin
             const id = await this.adoptKlapDevice(adopt, nativeId, klapEntry.report);
             clearTimeout(klapEntry.timeout);
             this.discoveredKlapDevices.delete(nativeId);
+            void this.onDeviceEvent(ScryptedInterface.DeviceDiscovery, undefined);
+            return id;
+        }
+
+        const tpapCamEntry = this.discoveredTpapCameras.get(nativeId);
+        if (tpapCamEntry) {
+            const id = await this.adoptTpapCamera(adopt, nativeId, tpapCamEntry.camera);
+            clearTimeout(tpapCamEntry.timeout);
+            this.discoveredTpapCameras.delete(nativeId);
             void this.onDeviceEvent(ScryptedInterface.DeviceDiscovery, undefined);
             return id;
         }
@@ -2860,6 +3038,25 @@ class KasaPlugin
         if (adopt.settings.password) camera.storageSettings.values.password = adopt.settings.password.toString();
 
         // Now that credentials are set, probe for child devices (spotlight, siren, etc.).
+        camera.refreshChildDevices().catch(e => this.console.warn('post-adopt refreshChildDevices failed', e));
+
+        return camera.id;
+    }
+
+    private async adoptTpapCamera(adopt: AdoptDevice, nativeId: string, cam: TpapDiscoveredCamera): Promise<string> {
+        const name = adopt.settings.name?.toString() || `Kasa Camera (${cam.address})`;
+        const room = adopt.settings.room?.toString() || undefined;
+        await this.registerCamera(nativeId, name, room, {
+            mac: cam.mac || undefined,
+            ip: cam.address,
+        });
+        const camera = (await this.getDevice(nativeId)) as KasaCamera;
+        camera.storageSettings.values.ip = cam.address;
+        camera.storageSettings.values.port = KASA_DEFAULT_PORT;
+        if (adopt.settings.username) camera.storageSettings.values.username = adopt.settings.username.toString();
+        if (adopt.settings.password) camera.storageSettings.values.password = adopt.settings.password.toString();
+
+        // Probe child devices and backfill model/firmware/MAC/serial via system.get_sysinfo over TPAP.
         camera.refreshChildDevices().catch(e => this.console.warn('post-adopt refreshChildDevices failed', e));
 
         return camera.id;

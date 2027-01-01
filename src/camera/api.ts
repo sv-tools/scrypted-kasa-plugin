@@ -1,7 +1,7 @@
 import https from 'https';
 import type { IncomingMessage } from 'http';
 import type { Readable } from 'stream';
-import { kasaStreamAuth, markStaleSocket, retryStaleSocketOnce } from './http';
+import { createKasaPskConnection, KasaMediaPsk, kasaStreamAuth, markStaleSocket, retryStaleSocketOnce } from './http';
 
 // Kasa cameras serve a non-standard mixed multipart stream over HTTPS on this port/path.
 // Reverse-engineered: https://medium.com/@hu3vjeen/reverse-engineering-tp-link-kc100-bac4641bf1cd
@@ -87,6 +87,8 @@ export interface KasaConnectOptions {
     port?: number;
     username: string;
     password: string;
+    // When set (2.4.x camera firmware), open :19443 over TLS 1.2 PSK instead of standard TLS.
+    psk?: KasaMediaPsk;
 }
 
 export interface KasaPart {
@@ -120,12 +122,21 @@ export async function fetchKasaSnapshot(options: KasaConnectOptions): Promise<Bu
 
 function sendSnapshotRequest(options: KasaConnectOptions, auth: string): Promise<Buffer> {
     return new Promise<Buffer>((resolve, reject) => {
+        const psk = options.psk;
         const req = https.request(
             {
                 host: options.ip,
                 port: options.port || KASA_DEFAULT_PORT,
                 method: 'GET',
                 path: KASA_SNAPSHOT_PATH,
+                // For TLS-PSK, avoid the default globalAgent pool (which does not key sockets by
+                // pskCallback and could reuse a socket from an older rotated PSK).
+                ...(psk
+                    ? {
+                          agent: false,
+                          createConnection: opts => createKasaPskConnection(opts, psk),
+                      }
+                    : {}),
                 rejectUnauthorized: false,
                 headers: { Authorization: auth, Accept: 'image/*' },
             },
@@ -180,6 +191,7 @@ export class KasaClient {
 
         // Cameras present a self-signed cert. The body is consumed as a long-lived stream
         // rather than buffered to completion, so we don't read the response body here.
+        const psk = options.psk;
         const response = await new Promise<IncomingMessage>((resolve, reject) => {
             const req = https.request(
                 {
@@ -191,6 +203,7 @@ export class KasaClient {
                     // leaves a kept-alive socket to this same port there, and if the camera has
                     // since closed it the stream request would fail on it.
                     agent: false,
+                    ...(psk ? { createConnection: opts => createKasaPskConnection(opts, psk) } : {}),
                     rejectUnauthorized: false,
                     headers: {
                         Authorization: auth,
@@ -231,7 +244,7 @@ export class KasaClient {
             throw new Error(`unexpected content-type: ${contentType}`);
         }
 
-        const m = /boundary=([^;\s]+)/i.exec(contentType);
+        const m = /boundary="?([^";\s]+)"?/i.exec(contentType);
         if (!m) {
             response.destroy();
             throw new Error(`missing boundary in content-type: ${contentType}`);

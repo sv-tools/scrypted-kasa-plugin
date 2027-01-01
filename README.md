@@ -18,6 +18,11 @@ In Scrypted:
 
 ## Cameras
 
+- Supports both pre-2.4 firmware (HTTP Basic auth + standard HTTPS) and **2.4.x camera
+  firmware** (e.g. EC70/EC71 HW 4.0 on firmware 2.4.3), automatically switching `:10443`
+  controls to **TPAP (SPAKE2+)** and fetching the local media key via `get_media_psk` to
+  open `:19443` (stream/snapshot) and `:18443` (talk) over **TLS-PSK** — no cloud or NOC
+  enrollment required.
 - Reads the camera's proprietary multipart stream (HTTPS port 19443, `/https/stream/mixed`)
   and re-streams H.264 video + G.711 µ-law audio over local RTSP for Scrypted, HomeKit, the
   NVR, etc.
@@ -155,8 +160,9 @@ Adopted devices get their IP, port, name, model, MAC, serial number, and hardwar
 version populated automatically (HomeKit shows the hardware version as Hardware
 Revision). The manufacturer is reported as `TP-Link Kasa`.
 
-Discovery sweeps each connected /24 over both UDP/9999 (legacy IOT & cameras) and
-UDP/20002 (TDP v2 for Matter-era KLAP/TPAP devices):
+Discovery sweeps each connected /24 over UDP/9999 (legacy IOT & cameras), UDP/20002
+(TDP v2 for Matter-era KLAP/TPAP devices), and TCP/10443 (read-only TPAP `discover`
+probe for 2.4.x cameras that no longer answer UDP/9999):
 
 - A **broadcast** probe on each port.
 - A **paced unicast** probe at every IP on the subnet (~3 ms between sends).

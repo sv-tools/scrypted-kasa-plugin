@@ -1,8 +1,13 @@
 import dgram from 'dgram';
+import net from 'net';
 import { networkInterfaces } from 'os';
 import { xorDecryptInPlace, xorEncryptInPlace } from './cipher';
+import { discoverCameraTpap } from './tpap';
 
 export const KASA_DISCOVERY_PORT = 9999;
+const KASA_TPAP_CAMERA_PORT = 10443;
+const TPAP_TCP_PROBE_TIMEOUT_MS = 600;
+const TPAP_DISCOVER_CONCURRENCY = 32;
 const KASA_DISCOVERY_PROBE = '{"system":{"get_sysinfo":{}}}';
 
 // Encrypted probe payload built once at module load and reused across every discovery
@@ -239,4 +244,66 @@ export async function discoverKasa(durationMs: number = 2500, console?: Console)
             }
         });
     });
+}
+
+export interface TpapDiscoveredCamera {
+    address: string;
+    mac: string;
+    pake: number[];
+    port: number;
+}
+
+function tcpPortOpen(host: string, port: number, timeoutMs: number): Promise<boolean> {
+    return new Promise(resolve => {
+        let settled = false;
+        const finish = (open: boolean) => {
+            if (settled) return;
+            settled = true;
+            try {
+                socket.destroy();
+            } catch {}
+            resolve(open);
+        };
+        const socket = net.connect({ host, port });
+        socket.setTimeout(timeoutMs, () => finish(false));
+        socket.once('connect', () => finish(true));
+        socket.once('error', () => finish(false));
+    });
+}
+
+// Discover 2.4.x Kasa cameras (EC70/EC71/KD110) on the local /24. These builds no longer
+// answer UDP 9999 or UDP 20002, so we check for an open TCP :10443 listener and confirm
+// with a read-only TPAP `discover` POST (no credentials sent, never triggers lockout).
+export async function discoverTpapCameras(
+    excludeIps?: ReadonlySet<string>,
+    console?: Console,
+): Promise<TpapDiscoveredCamera[]> {
+    const ips = [...localSubnetIps()].filter(ip => !excludeIps?.has(ip));
+    if (!ips.length) return [];
+
+    const found: TpapDiscoveredCamera[] = [];
+    let idx = 0;
+
+    const worker = async () => {
+        while (idx < ips.length) {
+            const ip = ips[idx++];
+            if (!(await tcpPortOpen(ip, KASA_TPAP_CAMERA_PORT, TPAP_TCP_PROBE_TIMEOUT_MS))) continue;
+            try {
+                const info = await discoverCameraTpap(ip, KASA_TPAP_CAMERA_PORT, 2000);
+                if (!info) continue;
+                found.push({
+                    address: ip,
+                    mac: info.mac,
+                    pake: info.pake,
+                    port: KASA_TPAP_CAMERA_PORT,
+                });
+            } catch (e) {
+                console?.warn('kasa tpap camera discovery: probe failed for', ip, e);
+            }
+        }
+    };
+
+    const workers = Array.from({ length: Math.min(TPAP_DISCOVER_CONCURRENCY, ips.length) }, () => worker());
+    await Promise.all(workers);
+    return found;
 }

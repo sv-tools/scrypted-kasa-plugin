@@ -685,29 +685,39 @@ switches `:18443` / `:19443` to TLS-PSK. UDP 9999 discovery no longer answers on
 - **SPAKE2+ handshake:** Uses the same RFC 9383 NIST P-256 / AES-128-CCM exchange as
   [TPAP on Matter-era switches and plugs](#tpap-spake2--aes-128-ccm-on-newer-firmware), over HTTPS
   on `:10443`. On EC71 2.4.3, `pake_register` returns cipher suite `1`, `5000` iterations,
-  `aes_128_ccm`, and no `extra_crypt`.
+  `aes_128_ccm`, and either no `extra_crypt` or `extra_crypt: {"type":"password_shadow","params":{"passwd_id":1,"passwd_prefix":"$1$<salt>$"}}`.
+  Use one connection per request (`Connection: close`) on `:10443` — cameras drop kept-alive
+  connections between login steps and `/ds` calls.
 - **Camera credential format:** Unlike switches/plugs, `username` in `pake_register` is
   `md5_hex("admin")` and the SPAKE2+ passcode is lowercase **`md5_hex(password)`** (with no
-  username prefix). Repeated failed logins trigger IP lockout (`tpap IP locking.`).
+  username prefix) — or **`md5_crypt(md5_hex(password), salt)`** (crypt(3) `$1$`) when
+  `pake_register` sends `extra_crypt` `password_shadow` with `passwd_id: 1` and a `$1$<salt>$`
+  prefix. Repeated failed logins trigger IP lockout (`tpap IP locking.`).
 - **Session requests (`/stok=<stok>/ds`):** Send standard LINKIE / `smartlife.cam.ipcamera.*` JSON
   inside the AES-128-CCM session (e.g. `{"system":{"get_sysinfo":{}}}`). Unlike switches/plugs, the
   **AES-128-CCM-decrypted response body is still LINKIE-encoded** (`base64(xor_encrypt(json))`) and
-  must be base64-decoded and XOR-decrypted to obtain JSON.
+  must be base64-decoded and XOR-decrypted to obtain JSON. Control and motion RPCs
+  (`vod.get_detect_event_state`, `motionDetect.*`, etc.) work over this session.
 
 #### Media ports (`:19443` and `:18443` TLS-PSK)
 
 - Both `media-service` (`:19443`) and `speaker` (`:18443`) refuse ordinary TLS handshakes with
   `handshake_failure` unless PSK cipher suites are offered, in which case they select
   **`ECDHE-PSK-AES128-CBC-SHA256`** with no identity hint.
-- In 2.4.0 firmware (`ulinkied`), the PSK is **randomly generated on the camera** and fetched over
-  the authenticated `:10443` session via **`smartlife.cam.ipcamera.system.get_media_psk`**:
+- The PSK is **randomly generated on the camera** and fetched over the authenticated `:10443` TPAP
+  session via **`smartlife.cam.ipcamera.system.get_media_psk`** (verified live on EC71 HW 4.0 /
+  firmware `2.4.3`, with no cloud or NOC enrollment required):
   - Returns `{"psk_id":"media_psk","psk_key":"<32-char random>","expired":<remaining_seconds>,"err_code":0}`.
   - The camera stores `media_psk` in UCI with a **7-day (`604,800` s) TTL**; when missing or
     expired, `get_media_psk` generates a fresh 32-character random `psk_key`, sets `psk_id` to the
     literal `"media_psk"`, and notifies `media-service` and `speaker` via `ubus send media_update_psk`
     to reload `mbedtls_ssl_conf_psk`.
-  - *(Note: live end-to-end streaming over TLS-PSK with `get_media_psk` — including whether HTTP
-    Basic auth is still checked inside the PSK tunnel — has not yet been verified on hardware.)*
+  - Pass `psk_id` and the **raw UTF-8 bytes of `psk_key`** (not hex-decoded) as the TLS 1.2 PSK.
+    A stale or wrong key fails the handshake with a `bad_record_mac` alert; refetching
+    `get_media_psk` recovers.
+  - Inside the TLS-PSK tunnel, `GET /https/stream/mixed` on `:19443` returns HTTP `200` (with the
+    usual `Authorization: Basic` header using `base64(password)`) serving a chunked multipart H.264
+    + G.711 µ-law stream. Parts on 2.4.3 also carry an `X-Timestamp` header.
 
 ## Matter-era switches and plugs (KLAP)
 
@@ -933,7 +943,7 @@ comes from live devices rather than from the firmware archive.
 | Pan/tilt camera               | KC410S(US)         | stream, snapshot, audio-only stream, talk, LED, camera on/off, pan/tilt, motion |
 | Outdoor camera with spotlight | KC420WS            | stream, snapshot, talk, LED, spotlight, siren, camera on/off, motion            |
 | Video doorbell                | KD110              | stream, snapshot, motion (including doorbell press as motion)                   |
-| Other cameras                 | KC200, KC401, EC71 | stream and talk (EC71 on pre-2.4 fw; 2.4.3 TPAP control verified)               |
+| Other cameras                 | KC200, KC401, EC71 | stream and talk (EC71 pre-2.4 fw; 2.4.3 TPAP + TLS-PSK verified)                |
 | Energy-monitoring plug        | EP25(US)           | relay, energy monitoring, discovery                                             |
 | 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name` (also answers UDP 20002 KLAP) |
 | Energy-monitoring plug        | KP115(US) hw 1.0   | relay, energy monitoring, discovery                                             |
