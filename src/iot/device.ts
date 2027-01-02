@@ -142,7 +142,7 @@ export abstract class KasaIotDevice extends KasaIotBase implements OnOff {
             await this.onDeviceEvent(ScryptedInterface.Settings, undefined);
             return;
         }
-        return this.storageSettings.putSetting(key, value);
+        return super.putSetting(key, value);
     }
 
     // Per-device Readme tab. Surfaces static identity / network info — live state

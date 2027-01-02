@@ -42,7 +42,13 @@ import {
 } from './camera/api';
 import { isTlsHandshakeFailure, isTlsPskError, KasaMediaPsk } from './camera/http';
 import { KASA_TALK_PORT, KasaTalkSession } from './camera/intercom';
-import { KASA_LINKIE_CAMERA_OFF, KasaLinkieClient, KasaLinkieError, KasaPtzDirection } from './camera/linkie';
+import {
+    KASA_LINKIE_CAMERA_OFF,
+    KasaLinkieClient,
+    KasaLinkieError,
+    KasaPtzDirection,
+    KasaSdCardState,
+} from './camera/linkie';
 import { KasaStreamHandle, registerLiveCleanup, spawnKasaStream } from './camera/stream';
 import { KasaBulb } from './iot/bulb';
 import { KasaDimmer } from './iot/dimmer';
@@ -50,7 +56,14 @@ import { isKlapChildNativeId, KasaKlapDevice, KasaKlapDimmer, KasaKlapPlug, Kasa
 import { KasaPlug } from './iot/plug';
 import { KASA_IOT_PORT } from './iot/protocol';
 import { KasaSwitch } from './iot/switch';
-import { discoverKasa, discoverTpapCameras, KasaDiscoveredDevice, TpapDiscoveredCamera } from './shared/discovery';
+import {
+    discoverKasa,
+    discoverTpapCameras,
+    isStaleIpError,
+    KasaDiscoveredDevice,
+    TpapDiscoveredCamera,
+    UnreachableCallback,
+} from './shared/discovery';
 import {
     discoverKlapDevices,
     formatKlapProbeLog,
@@ -78,6 +91,9 @@ const STREAM_DOWN_RETRY_DELAY_MS = MAX_STREAM_HOLD_MS;
 // How long the stream must stay down before an auto-reboot, and the minimum gap between two.
 const STREAM_DOWN_REBOOT_AFTER_MS = 3 * 60_000;
 const AUTO_REBOOT_COOLDOWN_MS = 30 * 60_000;
+// Minimum gap between automatic reactive LAN discovery sweeps triggered when an adopted
+// device becomes unreachable (e.g. after a router reboot / DHCP IP rotation).
+const REACTIVE_REFRESH_COOLDOWN_MS = 5 * 60_000;
 
 // While the camera is turned off (Privacy Mode), how long a stream attempt is held before it
 // fails, and how often the switch is polled meanwhile. Turning Privacy Mode off through the
@@ -533,8 +549,17 @@ class KasaCamera
     private snapshotFlight?: { generation: number; promise: Promise<Buffer>; startedAt: number };
     // The connection settings the kept snapshot was taken with.
     private snapshotEndpoint?: string;
+    // Latched once a reactive LAN sweep has run for this camera while unreachable, so an
+    // intentionally unplugged camera does not trigger repeated sweeps on every cooldown.
+    private unreachableReported = false;
+    // Cached SD card state from refreshChildDevices() or after formatting.
+    private sdCardState?: KasaSdCardState;
+    private sdFormatPollTimer?: NodeJS.Timeout;
 
-    constructor(nativeId: string) {
+    constructor(
+        nativeId: string,
+        private readonly onUnreachable?: UnreachableCallback,
+    ) {
         super(nativeId);
         // Probe-and-register child devices once settings are available. process.nextTick
         // defers past constructor so storageSettings is fully wired.
@@ -554,6 +579,22 @@ class KasaCamera
                 .catch(e => this.console.warn('refreshChildDevices failed', e))
                 .finally(() => this.applyCameraFeatures());
         });
+    }
+
+    clearUnreachable(): void {
+        this.unreachableReported = false;
+    }
+
+    private reportIfStaleIp(e: unknown): void {
+        if (this.released || this.unreachableReported || !this.onUnreachable) return;
+        // Never treat a wedged stream server (where :10443 still answered) or Privacy Mode
+        // as a rotated IP.
+        if (e instanceof CameraOffError || e instanceof StreamServerDownError) return;
+        if (!isStaleIpError(e, true)) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (this.onUnreachable(`${this.name || this.nativeId}: ${msg}`)) {
+            this.unreachableReported = true;
+        }
     }
 
     private cachedLinkie?: { client: KasaLinkieClient; ip: string; username: string; password: string };
@@ -1036,6 +1077,11 @@ class KasaCamera
         const cameraEnabled = await linkie.getCameraEnabled();
         const ptzCapability = await linkie.getPtzCapability();
         const ptzPresets = ptzCapability ? await linkie.getPtzPresets() : [];
+        const sdCardState = await linkie.getSdCardState();
+        if (sdCardState !== undefined) {
+            this.sdCardState = sdCardState;
+            this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+        }
 
         if (ledState !== undefined) this.on = ledState === 'on';
 
@@ -1185,8 +1231,34 @@ class KasaCamera
         },
     });
 
+    private formatSdCardStatus(sd: KasaSdCardState): string {
+        if (sd.state === 'no sdcard') return 'No SD card';
+        if (sd.state === 'formatting') return 'Formatting…';
+        const usage = sd.used && sd.total ? `${sd.used} / ${sd.total}` : sd.capacity || '';
+        const free = sd.free ? ` (${sd.free} free)` : '';
+        return usage ? `${sd.state} — ${usage}${free}` : sd.state;
+    }
+
+    private pollSdCardAfterFormat(remainingAttempts = 20): void {
+        clearTimeout(this.sdFormatPollTimer);
+        this.sdFormatPollTimer = undefined;
+        if (this.released || remainingAttempts <= 0) return;
+        this.sdFormatPollTimer = setTimeout(async () => {
+            this.sdFormatPollTimer = undefined;
+            if (this.released) return;
+            const refreshed = await this.linkie().getSdCardState();
+            if (this.released) return;
+            if (refreshed !== undefined) {
+                this.sdCardState = refreshed;
+                this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+                if (refreshed.state !== 'formatting') return;
+            }
+            this.pollSdCardAfterFormat(remainingAttempts - 1);
+        }, 3_000);
+    }
+
     async getSettings(): Promise<Setting[]> {
-        return [
+        const settings: Setting[] = [
             {
                 key: 'streamStatus',
                 title: 'Video stream',
@@ -1195,15 +1267,36 @@ class KasaCamera
                 ...this.describeStreamStatus(),
             },
             ...(await this.storageSettings.getSettings()),
-            {
-                key: 'reboot',
-                title: 'Reboot camera',
-                description:
-                    'Restart the camera. Fixes a camera whose video stream stopped (connection refused ' +
-                    'on the stream port) while it still answers controls. It is offline for about 30 s.',
-                type: 'button',
-            },
         ];
+        if (this.sdCardState) {
+            settings.push({
+                key: 'sdCardStatus',
+                group: 'SD Card',
+                title: 'SD card',
+                type: 'string',
+                readonly: true,
+                value: this.formatSdCardStatus(this.sdCardState),
+            });
+            if (this.sdCardState.state !== 'no sdcard') {
+                settings.push({
+                    key: 'formatSdCard',
+                    group: 'SD Card',
+                    title: 'Format SD card',
+                    description:
+                        "Erase all local recordings and format the camera's microSD card. This cannot be undone.",
+                    type: 'button',
+                });
+            }
+        }
+        settings.push({
+            key: 'reboot',
+            title: 'Reboot camera',
+            description:
+                'Restart the camera. Fixes a camera whose video stream stopped (connection refused ' +
+                'on the stream port) while it still answers controls. It is offline for about 30 s.',
+            type: 'button',
+        });
+        return settings;
     }
 
     // Per-camera Readme tab. Surfaces what the user can't easily see otherwise: the
@@ -1231,6 +1324,9 @@ class KasaCamera
                 ['IP', ipLine],
                 ['Stream port', String(streamPort)],
                 ['Protocol', isTpap ? 'TPAP + TLS-PSK (2.4.x)' : 'LINKIE2 + HTTPS'],
+                ...(this.sdCardState
+                    ? ([['SD card', this.formatSdCardStatus(this.sdCardState)]] as [string, string][])
+                    : []),
             ]),
             '```',
             '',
@@ -1255,8 +1351,21 @@ class KasaCamera
     }
 
     async putSetting(key: string, value: SettingValue): Promise<void> {
+        if (key === 'formatSdCard') {
+            this.console.log('formatting camera SD card');
+            await this.linkie().formatSdCard();
+            const refreshed = await this.linkie().getSdCardState();
+            if (refreshed !== undefined) this.sdCardState = refreshed;
+            this.onDeviceEvent(ScryptedInterface.Settings, undefined);
+            if (!refreshed || refreshed.state === 'formatting') this.pollSdCardAfterFormat();
+            return;
+        }
         if (key === 'reboot') {
             this.console.log('rebooting camera');
+            // Reset auto-reboot tracking so a manual reboot doesn't immediately trigger a
+            // second auto-reboot while the camera is still coming back up.
+            this.streamDownSince = undefined;
+            this.lastAutoRebootAt = Date.now();
             await this.linkie().reboot();
             // The camera is about to drop every socket anyway; closing ours now lets clients
             // start their reconnect loop immediately instead of waiting for a read timeout.
@@ -1285,6 +1394,7 @@ class KasaCamera
             return;
         }
         if (key === 'ip' || key === 'port' || key === 'username' || key === 'password') {
+            if (key === 'ip') this.unreachableReported = false;
             // Tear down active streams + intercom — they're holding TCP sockets to the old
             // endpoint, which keeps delivering frames from the wrong camera until something
             // else closes them. Clients will reconnect against the new settings.
@@ -1525,7 +1635,10 @@ class KasaCamera
                         'down',
                         'The camera refuses video connections but still answers controls; its stream server has stopped. Press Reboot camera below.',
                     );
-                else this.setStreamStatus('down', err.message);
+                else {
+                    this.setStreamStatus('down', err.message);
+                    this.reportIfStaleIp(err);
+                }
                 if (!(err instanceof CameraOffError) || attempt >= 1 || !(await this.waitForCameraOn(holdDeadline))) {
                     if (this.storageSettings.values.disconnectStream) {
                         this.setStreamStatus('disconnected');
@@ -1541,10 +1654,19 @@ class KasaCamera
             this.setStreamStatus('disconnected');
             throw new StreamDisconnectedError();
         }
+        const prevStatus = this.streamStatus;
         this.setStreamStatus('active');
+        this.unreachableReported = false;
         if (this.streamDownSince !== undefined) {
             this.console.log(`video stream is back after ${Math.round((Date.now() - this.streamDownSince) / 1000)} s`);
             this.streamDownSince = undefined;
+        }
+        // Re-probe camera state (including SD card status) after a real outage such as a reboot
+        // or power cycle to pull/swap an SD card, ignoring brief sub-15 s network blips.
+        if (prevStatus?.state === 'down' && Date.now() - prevStatus.since >= 15_000) {
+            this.refreshChildDevices().catch(e =>
+                this.console.warn('camera refresh after outage failed:', (e as Error).message),
+            );
         }
         if (this.cameraOffLogged) {
             this.cameraOffLogged = false;
@@ -1841,6 +1963,8 @@ class KasaCamera
         // motionDetected write.
         this.haltMotionPoll();
         clearTimeout(this.motionHoldTimer);
+        clearTimeout(this.sdFormatPollTimer);
+        this.sdFormatPollTimer = undefined;
         this.cachedLinkie?.client.destroy();
         this.cachedLinkie = undefined;
         this.dropSnapshot();
@@ -1921,6 +2045,8 @@ class KasaPlugin
     // click resets the user-applied filter. Returning cached results skips both.
     private static SCAN_COOLDOWN_MS = 5000;
     private lastScanAt = 0;
+    private lastReactiveRefreshAt = 0;
+    private refreshRunning = false;
 
     constructor(nativeId?: string) {
         super(nativeId);
@@ -1973,16 +2099,39 @@ class KasaPlugin
         if (key === 'refresh') await this.refreshAllDevices();
     }
 
+    // Reactive IP refresh triggered when an adopted device hits an unreachable / wrong-host
+    // error (typical after a router reboot or DHCP lease rotation). Throttled by a plugin-wide
+    // cooldown and shared via refreshAllDevices()'s singleFlight so a simultaneous outage across
+    // many devices runs a single UDP sweep. Returns true when a sweep started or is already in
+    // flight (so the caller latches until recovery), or false if suppressed by cooldown.
+    private requestDeviceRefresh(reason: string): boolean {
+        if (this.refreshRunning) return true;
+        const now = Date.now();
+        if (now - this.lastReactiveRefreshAt < REACTIVE_REFRESH_COOLDOWN_MS) return false;
+        this.lastReactiveRefreshAt = now;
+        this.console.log(`auto-refresh: ${reason}; running discovery sweep`);
+        this.refreshAllDevices().catch(e => this.console.warn('auto-refresh failed', e));
+        return true;
+    }
+
     // Re-run UDP discovery and update each adopted device's `info` (model, hardware version,
     // firmware, IP, MAC) from the fresh sysinfo response. Devices that don't respond to the sweep
     // (powered off, on a different subnet) are left alone — we don't want to clobber
     // good cached data with a one-shot network blip. Shared, so two clicks of the Refresh
     // button don't start two overlapping sweeps.
-    private refreshAllDevices = singleFlight(() => this.refreshAllDevicesInternal());
+    private refreshAllDevices = singleFlight(async () => {
+        this.refreshRunning = true;
+        this.lastReactiveRefreshAt = Date.now();
+        try {
+            await this.refreshAllDevicesInternal();
+        } finally {
+            this.refreshRunning = false;
+        }
+    });
 
     private async refreshAllDevicesInternal(): Promise<void> {
-        this.console.log('refresh: running UDP discovery sweep (9999 + 20002)');
-        const [responses, klapResponses] = await Promise.all([
+        this.console.log('refresh: running discovery sweep (UDP 9999 + UDP 20002 + TCP 10443 TPAP)');
+        const [responses, klapResponses, tpapCameraResponses] = await Promise.all([
             discoverKasa(2500, this.console).catch(e => {
                 this.console.error('refresh: UDP 9999 discovery failed', e);
                 return [] as KasaDiscoveredDevice[];
@@ -1990,6 +2139,10 @@ class KasaPlugin
             discoverKlapDevices(2500, this.console).catch(e => {
                 this.console.error('refresh: UDP 20002 discovery failed', e);
                 return [] as KlapDiscoveredDevice[];
+            }),
+            discoverTpapCameras(undefined, this.console).catch(e => {
+                this.console.error('refresh: TCP 10443 TPAP camera discovery failed', e);
+                return [] as TpapDiscoveredCamera[];
             }),
         ]);
 
@@ -2003,12 +2156,13 @@ class KasaPlugin
             smartTransport?: 'KLAP' | 'TPAP';
             klapVersion?: 'v1' | 'v2';
             httpPort?: number;
+            isTpapCamera?: boolean;
         }
 
         // Auto-discovered devices use deviceId as their nativeId, while manually-created ones
         // get a random nativeId — index by both deviceId and normalized MAC. Legacy UDP/9999
-        // replies take precedence over UDP/20002 when a device answers both (9999 carries sw_ver
-        // and hw_ver directly), while preserving any UDP/20002 smart transport metadata.
+        // replies take precedence over UDP/20002 and TCP/10443 when a device answers both (9999
+        // carries sw_ver and hw_ver directly), while preserving any UDP/20002 smart transport metadata.
         const byDeviceId = new Map<string, RefreshCandidate>();
         const byMac = new Map<string, RefreshCandidate>();
         const register = (c: RefreshCandidate, overwrite: boolean) => {
@@ -2038,6 +2192,19 @@ class KasaPlugin
                     smartTransport: r.isTpap ? 'TPAP' : r.isKlap ? 'KLAP' : undefined,
                     klapVersion: r.isKlap ? (r.encryptScheme?.lv === 1 ? 'v1' : 'v2') : undefined,
                     httpPort: r.encryptScheme?.httpPort,
+                },
+                false,
+            );
+        }
+        for (const cam of tpapCameraResponses) {
+            const macKey = normalizeMac(cam.mac);
+            if (!macKey) continue;
+            register(
+                {
+                    deviceId: `tpap-cam-${macKey}`,
+                    address: cam.address,
+                    mac: cam.mac,
+                    isTpapCamera: true,
                 },
                 false,
             );
@@ -2139,7 +2306,11 @@ class KasaPlugin
             const dev = this.devices.get(nativeId);
             if (dev?.storageSettings) {
                 dev.storageSettings.values.ip = fresh.address;
-                if (dev instanceof KasaCamera && prevIp && prevIp !== fresh.address) dev.closeStreams();
+                if (prevIp && prevIp !== fresh.address) dev.clearUnreachable();
+                if (dev instanceof KasaCamera) {
+                    if (prevIp && prevIp !== fresh.address) dev.closeStreams();
+                    if (fresh.isTpapCamera) dev.refreshChildDevices().catch(() => {});
+                }
                 if (dev instanceof KasaKlapDevice) {
                     if (transportChanged && fresh.smartTransport) {
                         dev.storageSettings.values.transport = fresh.smartTransport;
@@ -3129,40 +3300,41 @@ class KasaPlugin
         | KasaKlapSwitch
         | KasaKlapDimmer
         | undefined {
+        const onUnreachable: UnreachableCallback = reason => this.requestDeviceRefresh(reason);
         const storage = deviceManager.getDeviceStorage(nativeId);
         const kasaClass = this.pendingKasaClass.get(nativeId) ?? storage?.getItem('kasaClass');
         switch (kasaClass) {
             case 'camera':
-                return new KasaCamera(nativeId);
+                return new KasaCamera(nativeId, onUnreachable);
             case 'bulb':
-                return new KasaBulb(nativeId);
+                return new KasaBulb(nativeId, onUnreachable);
             case 'dimmer':
-                return new KasaDimmer(nativeId);
+                return new KasaDimmer(nativeId, onUnreachable);
             case 'switch':
-                return new KasaSwitch(nativeId);
+                return new KasaSwitch(nativeId, onUnreachable);
             case 'plug':
-                return new KasaPlug(nativeId);
+                return new KasaPlug(nativeId, onUnreachable);
             case 'klap-plug':
-                return new KasaKlapPlug(nativeId);
+                return new KasaKlapPlug(nativeId, onUnreachable);
             case 'klap-switch':
-                return new KasaKlapSwitch(nativeId);
+                return new KasaKlapSwitch(nativeId, onUnreachable);
             case 'klap-dimmer':
-                return new KasaKlapDimmer(nativeId);
+                return new KasaKlapDimmer(nativeId, onUnreachable);
         }
         // Legacy fallback for devices adopted before kasaClass added 'dimmer'. Older
         // adoptions stored a `dimmer=true` flag on the device's KasaPlug/KasaSwitch
         // storage when the underlying device was a dimmer; promote those to KasaDimmer.
-        if (storage?.getItem('dimmer') === 'true') return new KasaDimmer(nativeId);
+        if (storage?.getItem('dimmer') === 'true') return new KasaDimmer(nativeId, onUnreachable);
         const state = deviceManager.getDeviceState(nativeId);
         switch (state?.type) {
             case ScryptedDeviceType.Camera:
-                return new KasaCamera(nativeId);
+                return new KasaCamera(nativeId, onUnreachable);
             case ScryptedDeviceType.Switch:
-                return new KasaSwitch(nativeId);
+                return new KasaSwitch(nativeId, onUnreachable);
             case ScryptedDeviceType.Light:
-                return new KasaDimmer(nativeId);
+                return new KasaDimmer(nativeId, onUnreachable);
             case ScryptedDeviceType.Outlet:
-                return new KasaPlug(nativeId);
+                return new KasaPlug(nativeId, onUnreachable);
         }
         return undefined;
     }

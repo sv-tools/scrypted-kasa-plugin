@@ -601,6 +601,8 @@ Other methods:
 | Move one step       | `ptz` / `set_move`               | `{"direction":"left"\|"right"\|"top"\|"bottom","speed":1..10}` | `err_code`. Directions are lowercase, using `top`/`bottom` (not `up`/`down`). `speed` controls step size, not velocity: each call moves one discrete step (1 ≈ 50 units, 10 ≈ 333 units on the tilt axis) and stops. Returns `-41203` for bad arguments or when already at an end stop. No home or zoom command is known (see below for untested absolute positioning methods). |
 | Go to viewpoint     | `ptz` / `set_run_to_preset`      | `{"index":n}` (1-based)                                        | `err_code`                                                                                                                                                                                                                                                                                                                    |
 | Motion state        | `vod` / `get_detect_event_state` | `{"timestamp":<Unix seconds>}`                                 | `{"err_code":0,"is_moving":true\|false,…}`                                                                                                                                                                                                                                                                                    |
+| SD card status      | `sdCard` / `get_sd_card_state`   | `{}`                                                           | `{"err_code":0,"state":"ok"\|"formatting"\|"no sdcard","detect_state":…,"total":"55.96 GB","used":"55.96 GB","free":"944.00 KB","sd_capacity":"58.91 GB","reserve_capacity":"2.94 GB"}`. During formatting, `state` briefly reports `"formatting"` with stale usage counts until the card finishes (~15–20 s). |
+| Format SD card      | `sdCard` / `set_format_sd_card`  | `{}`                                                           | `err_code`. Asynchronously erases and formats the inserted microSD card on the camera.                                                                                                                                                                                                                          |
 
 Motion details:
 
@@ -631,7 +633,6 @@ used by this plugin:
 | `siren`                      | `set_state_with_duration`, `set_config`/`get_config` (KC420WS only)                                                                                         |
 | `videoControl`               | `get_resolution`/`set_resolution`, `get_rotation_degree`/`set_rotation_degree`, `get_LDC_attr`/`set_LDC_attr`, `get_power_frequency`                        |
 | `vod`                        | `get_record_zone_range`/`_brief`/`_list`, `get_detect_zone_*`, `set_start_playback`/`set_pause_playback`/`set_download_playback`, `get_playback_info`       |
-| `sdCard`                     | `get_sd_card_state`, `set_format_sd_card`                                                                                                                   |
 | `dateTime`                   | `get_time`, `set_time`, `get_time_zone`, `set_time_zone`, `get_status`                                                                                      |
 | `OSD`                        | `get_time_is_enable`/`set_time_is_enable`, `get_logo_is_enable`/`set_logo_is_enable`                                                                        |
 | `dndSchedule`, `camSchedule` | `get_rules`, `add_rule`, `edit_rule`, `delete_rule`, `delete_all_rules`, `set_dnd_enable`                                                                   |
@@ -669,8 +670,9 @@ These error codes are identical across the KC410S, KC420WS, and KD110.
 ### Newer camera firmware (2.4.x): TPAP and TLS-PSK
 
 Camera firmware `2.4.x` (analyzed in KD110 `2.4.0 Build 20260518` binaries and verified live on
-EC71 `2.4.3 Build 20260902`) replaces HTTP Basic auth on `:10443` with TPAP (SPAKE2+ / `stok`) and
-switches `:18443` / `:19443` to TLS-PSK. UDP 9999 discovery no longer answers on these builds.
+EC70 HW 4.0 and EC71 HW 4.0 running `2.4.3`) replaces HTTP Basic auth on `:10443` with TPAP
+(SPAKE2+ / `stok`) and switches `:18443` / `:19443` to TLS-PSK. UDP 9999 discovery no longer
+answers on these builds.
 
 #### Control plane (`:10443` TPAP over HTTPS)
 
@@ -696,8 +698,14 @@ switches `:18443` / `:19443` to TLS-PSK. UDP 9999 discovery no longer answers on
 - **Session requests (`/stok=<stok>/ds`):** Send standard LINKIE / `smartlife.cam.ipcamera.*` JSON
   inside the AES-128-CCM session (e.g. `{"system":{"get_sysinfo":{}}}`). Unlike switches/plugs, the
   **AES-128-CCM-decrypted response body is still LINKIE-encoded** (`base64(xor_encrypt(json))`) and
-  must be base64-decoded and XOR-decrypted to obtain JSON. Control and motion RPCs
-  (`vod.get_detect_event_state`, `motionDetect.*`, etc.) work over this session.
+  must be base64-decoded and XOR-decrypted to obtain JSON. Control, PTZ, and motion RPCs
+  (`ptz.*`, `vod.get_detect_event_state`, `motionDetect.*`, etc.) work over this session.
+  - **Unencrypted error replies:** Error responses on `/stok=<stok>/ds` (for example, `-10008`
+    `"Unsupported API call."` when probing an unsupported module such as `dayNight.get_force_lamp_state`
+    on an EC70) can come back **unencrypted** directly as LINKIE-encoded text (starting with
+    `0PKB`, i.e. `xor_ab(base64)` = `{"s...`) or plain JSON without the 4-byte sequence prefix or
+    AES-128-CCM tag. Clients should attempt AEAD decryption first and fall back to LINKIE/JSON
+    decoding on the raw body when AEAD fails.
 
 #### Media ports (`:19443` and `:18443` TLS-PSK)
 
@@ -705,8 +713,8 @@ switches `:18443` / `:19443` to TLS-PSK. UDP 9999 discovery no longer answers on
   `handshake_failure` unless PSK cipher suites are offered, in which case they select
   **`ECDHE-PSK-AES128-CBC-SHA256`** with no identity hint.
 - The PSK is **randomly generated on the camera** and fetched over the authenticated `:10443` TPAP
-  session via **`smartlife.cam.ipcamera.system.get_media_psk`** (verified live on EC71 HW 4.0 /
-  firmware `2.4.3`, with no cloud or NOC enrollment required):
+  session via **`smartlife.cam.ipcamera.system.get_media_psk`** (verified live on EC70 HW 4.0 and
+  EC71 HW 4.0 / firmware `2.4.3`, with no cloud or NOC enrollment required):
   - Returns `{"psk_id":"media_psk","psk_key":"<32-char random>","expired":<remaining_seconds>,"err_code":0}`.
   - The camera stores `media_psk` in UCI with a **7-day (`604,800` s) TTL**; when missing or
     expired, `get_media_psk` generates a fresh 32-character random `psk_key`, sets `psk_id` to the
@@ -940,10 +948,11 @@ comes from live devices rather than from the firmware archive.
 
 | Device                        | Model              | What is used                                                                    |
 | ----------------------------- | ------------------ | ------------------------------------------------------------------------------- |
-| Pan/tilt camera               | KC410S(US)         | stream, snapshot, audio-only stream, talk, LED, camera on/off, pan/tilt, motion |
-| Outdoor camera with spotlight | KC420WS            | stream, snapshot, talk, LED, spotlight, siren, camera on/off, motion            |
-| Video doorbell                | KD110              | stream, snapshot, motion (including doorbell press as motion)                   |
-| Other cameras                 | KC200, KC401, EC71 | stream and talk (EC71 pre-2.4 fw; 2.4.3 TPAP + TLS-PSK verified)                |
+| Pan/tilt camera               | KC410S(US)         | stream, snapshot, audio-only stream, talk, LED, camera on/off, pan/tilt, motion, SD card |
+| Pan/tilt camera (2.4.x TPAP)  | EC70 (HW 4.0)      | TCP `:10443` TPAP discovery & controls, TLS-PSK stream (`:19443`), pan/tilt (fw 2.4.3)   |
+| Outdoor camera with spotlight | KC420WS            | stream, snapshot, talk, LED, spotlight, siren, camera on/off, motion, SD card            |
+| Video doorbell                | KD110              | stream, snapshot, motion (including doorbell press as motion), SD card                   |
+| Other cameras                 | KC200, KC401, EC71 | stream and talk (EC71 pre-2.4 fw; 2.4.3 TPAP + TLS-PSK verified)                         |
 | Energy-monitoring plug        | EP25(US)           | relay, energy monitoring, discovery                                             |
 | 3-way dimmer switch           | KS230              | relay, brightness, dimmer detection by `dev_name` (also answers UDP 20002 KLAP) |
 | Energy-monitoring plug        | KP115(US) hw 1.0   | relay, energy monitoring, discovery                                             |
