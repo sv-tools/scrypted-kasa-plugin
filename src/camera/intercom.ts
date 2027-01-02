@@ -64,9 +64,9 @@ export class KasaTalkSession {
             method: 'POST',
             path: `${KASA_TALK_PATH}?${search.toString()}`,
             // Dedicated connection: talk is a long-lived chunked POST and (for 2.4.x) may use
-            // a per-camera TLS-PSK socket that shouldn't share globalAgent's pool.
-            agent: false,
-            ...(psk ? { createConnection: opts => createKasaPskConnection(opts, psk) } : {}),
+            // a per-camera TLS-PSK socket that shouldn't share globalAgent's pool. Omit `agent`
+            // when passing `createConnection` so Node invokes it instead of a fresh https.Agent.
+            ...(psk ? { createConnection: opts => createKasaPskConnection(opts, psk) } : { agent: false }),
             rejectUnauthorized: false,
             headers: {
                 Authorization: auth,
