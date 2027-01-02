@@ -129,14 +129,11 @@ function sendSnapshotRequest(options: KasaConnectOptions, auth: string): Promise
                 port: options.port || KASA_DEFAULT_PORT,
                 method: 'GET',
                 path: KASA_SNAPSHOT_PATH,
-                // For TLS-PSK, avoid the default globalAgent pool (which does not key sockets by
-                // pskCallback and could reuse a socket from an older rotated PSK).
-                ...(psk
-                    ? {
-                          agent: false,
-                          createConnection: opts => createKasaPskConnection(opts, psk),
-                      }
-                    : {}),
+                // For TLS-PSK, pass createConnection without `agent: false`: in Node's
+                // http.ClientRequest, `agent: false` creates a fresh https.Agent that ignores
+                // `options.createConnection`, whereas omitting `agent` skips pooling and calls
+                // `createConnection` directly.
+                ...(psk ? { createConnection: opts => createKasaPskConnection(opts, psk) } : {}),
                 rejectUnauthorized: false,
                 headers: { Authorization: auth, Accept: 'image/*' },
             },
@@ -201,9 +198,10 @@ export class KasaClient {
                     path: KASA_STREAM_PATH,
                     // Its own connection, never one from the default agent's pool: a snapshot
                     // leaves a kept-alive socket to this same port there, and if the camera has
-                    // since closed it the stream request would fail on it.
-                    agent: false,
-                    ...(psk ? { createConnection: opts => createKasaPskConnection(opts, psk) } : {}),
+                    // since closed it the stream request would fail on it. For TLS-PSK, omit
+                    // `agent` when passing `createConnection` — Node's `agent: false` creates a
+                    // fresh https.Agent that ignores `options.createConnection`.
+                    ...(psk ? { createConnection: opts => createKasaPskConnection(opts, psk) } : { agent: false }),
                     rejectUnauthorized: false,
                     headers: {
                         Authorization: auth,

@@ -809,22 +809,26 @@ export class TpapClient implements SmartDeviceClient {
             }
         }
 
-        let decrypted: Buffer;
+        let json: any;
         try {
-            decrypted = this.decryptAead(session, seq, res.body);
+            const decrypted = this.decryptAead(session, seq, res.body);
+            let jsonText = decrypted.toString('utf8').trim();
+            if (this.cameraMode && !jsonText.startsWith('{')) {
+                // 2.4.x camera /stok=.../ds replies remain LINKIE-encoded (base64(xor_ab(json)))
+                // inside the AES-128-CCM payload.
+                const decoded = xorDecryptInPlace(Buffer.from(jsonText, 'base64')).toString('utf8');
+                if (decoded.startsWith('{')) jsonText = decoded;
+            }
+            json = JSON.parse(jsonText);
         } catch (e) {
-            this.session = undefined;
-            (e as any).tpapRetryable = true;
-            throw e;
+            const fallback = this.cameraMode ? this.tryDecodeCameraFallback(res.body) : undefined;
+            if (!fallback) {
+                this.session = undefined;
+                (e as any).tpapRetryable = true;
+                throw e;
+            }
+            json = fallback;
         }
-        let jsonText = decrypted.toString('utf8').trim();
-        if (this.cameraMode && !jsonText.startsWith('{')) {
-            // 2.4.x camera /stok=.../ds replies remain LINKIE-encoded (base64(xor_ab(json)))
-            // inside the AES-128-CCM payload.
-            const decoded = xorDecryptInPlace(Buffer.from(jsonText, 'base64')).toString('utf8');
-            if (decoded.startsWith('{')) jsonText = decoded;
-        }
-        const json = JSON.parse(jsonText);
         const topErr = extractTpapErrorCode(json);
         if (topErr !== 0) {
             if (SESSION_EXPIRED_CODES.has(topErr)) {
@@ -836,6 +840,30 @@ export class TpapClient implements SmartDeviceClient {
             throw new KlapProtocolError(topErr);
         }
         return json;
+    }
+
+    // 2.4.x cameras occasionally return /stok=<stok>/ds error replies (such as -10008
+    // "Unsupported API call" when probing an unsupported feature) unencrypted as LINKIE text
+    // (`base64(xor_ab(json))`) or plain JSON instead of AES-128-CCM.
+    private tryDecodeCameraFallback(raw: Buffer): any | undefined {
+        const text = raw.toString('utf8').trim();
+        if (!text) return undefined;
+        let jsonText: string | undefined;
+        if (text.startsWith('{')) {
+            jsonText = text;
+        } else if (/^[A-Za-z0-9+/=\s]+$/.test(text)) {
+            try {
+                const decoded = xorDecryptInPlace(Buffer.from(text, 'base64')).toString('utf8');
+                if (decoded.startsWith('{')) jsonText = decoded;
+            } catch {}
+        }
+        if (!jsonText) return undefined;
+        try {
+            const parsed = JSON.parse(jsonText);
+            return parsed && typeof parsed === 'object' ? parsed : undefined;
+        } catch {
+            return undefined;
+        }
     }
 
     private enqueue<T>(fn: () => Promise<T>): Promise<T> {
