@@ -253,6 +253,26 @@ export interface TpapDiscoveredCamera {
     port: number;
 }
 
+// Callback wired from KasaPlugin into each adopted device to trigger a cooldown-throttled
+// LAN discovery sweep when a device appears unreachable (e.g. after a DHCP IP rotation).
+// Returns true if a sweep was started or is already in flight (so the caller should latch
+// until recovery), or false if suppressed by cooldown (so the caller may try again later).
+export type UnreachableCallback = (reason: string) => boolean;
+
+// Network errors that commonly indicate a device's DHCP IP rotated (or another host took
+// its old address). ECONNREFUSED is opt-in because on cameras it can mean a wedged stream
+// server (:19443 refused while :10443 still answers), which is handled by Reboot camera.
+export function isStaleIpError(e: unknown, includeConnRefused = true): boolean {
+    if (!(e instanceof Error)) return false;
+    const code = (e as NodeJS.ErrnoException).code || '';
+    if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH' || code === 'ETIMEDOUT') return true;
+    if (includeConnRefused && code === 'ECONNREFUSED') return true;
+    const msg = e.message || '';
+    if (/\b(EHOSTUNREACH|ENETUNREACH|ETIMEDOUT)\b|timeout after \d+ms/i.test(msg)) return true;
+    if (includeConnRefused && /\bECONNREFUSED\b/.test(msg)) return true;
+    return false;
+}
+
 function tcpPortOpen(host: string, port: number, timeoutMs: number): Promise<boolean> {
     return new Promise(resolve => {
         let settled = false;

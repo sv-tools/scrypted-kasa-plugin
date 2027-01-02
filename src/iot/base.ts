@@ -1,5 +1,6 @@
 import { Readme, ScryptedDeviceBase, Setting, Settings, SettingValue } from '@scrypted/sdk';
 import type { StorageSettings } from '@scrypted/sdk/storage-settings';
+import { isStaleIpError, UnreachableCallback } from '../shared/discovery';
 import { formatKasaMac, renderKv } from '../shared/readme';
 import { KASA_IOT_PORT, kasaIotCall } from './protocol';
 
@@ -32,8 +33,14 @@ export abstract class KasaIotBase extends ScryptedDeviceBase implements Settings
     // (e.g., the device is slow), the second call would open a parallel TCP connection
     // and could race the first response. Sharing the in-flight promise avoids that.
     private refreshInFlight?: Promise<void>;
+    // Latched once a reactive LAN sweep has run for this device while unreachable, so a
+    // physically unplugged device does not trigger repeated sweeps on every cooldown.
+    private unreachableReported = false;
 
-    constructor(nativeId: string) {
+    constructor(
+        nativeId: string,
+        private readonly onUnreachable?: UnreachableCallback,
+    ) {
         super(nativeId);
         // Drive an initial state refresh on next tick (so storageSettings is ready) and a
         // periodic poll thereafter. A per-instance jitter on the first poll spreads the load
@@ -46,12 +53,25 @@ export abstract class KasaIotBase extends ScryptedDeviceBase implements Settings
         }, jitter);
     }
 
+    clearUnreachable(): void {
+        this.unreachableReported = false;
+    }
+
+    private reportIfStaleIp(e: unknown): void {
+        if (this.unreachableReported || !this.onUnreachable || !isStaleIpError(e)) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (this.onUnreachable(`${this.name || this.nativeId}: ${msg}`)) {
+            this.unreachableReported = true;
+        }
+    }
+
     getSettings(): Promise<Setting[]> {
         return this.storageSettings.getSettings();
     }
 
-    putSetting(key: string, value: SettingValue): Promise<void> {
-        return this.storageSettings.putSetting(key, value);
+    async putSetting(key: string, value: SettingValue): Promise<void> {
+        await this.storageSettings.putSetting(key, value);
+        if (key === 'ip' || key === 'port') this.unreachableReported = false;
     }
 
     abstract getReadmeMarkdown(): Promise<string>;
@@ -94,7 +114,13 @@ export abstract class KasaIotBase extends ScryptedDeviceBase implements Settings
     private async readState(): Promise<void> {
         // A manually added device has no address until the user fills it in.
         if (!this.storageSettings.values.ip) return;
-        await this.refreshStateInternal();
+        try {
+            await this.refreshStateInternal();
+            this.unreachableReported = false;
+        } catch (e) {
+            this.reportIfStaleIp(e);
+            throw e;
+        }
     }
 
     // Queries the device and copies its state onto this device's properties.
@@ -107,8 +133,15 @@ export abstract class KasaIotBase extends ScryptedDeviceBase implements Settings
         if (this[key] !== value) (this as ScryptedDeviceBase)[key] = value;
     }
 
-    protected callIot(command: Record<string, any>): Promise<any> {
-        return kasaIotCall(this.iotOptions(), command);
+    protected async callIot(command: Record<string, any>): Promise<any> {
+        try {
+            const res = await kasaIotCall(this.iotOptions(), command);
+            this.unreachableReported = false;
+            return res;
+        } catch (e) {
+            this.reportIfStaleIp(e);
+            throw e;
+        }
     }
 
     protected iotOptions() {

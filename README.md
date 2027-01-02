@@ -73,6 +73,9 @@ In Scrypted:
   (`smartlife.cam.ipcamera.system.set_reboot` over LINKIE2). Useful when the video stream
   stops — connection refused on port 19443 while the control port still answers — which
   otherwise needs a power cycle. The camera is back after about 30 s.
+- Shows **SD card** status (`smartlife.cam.ipcamera.sdCard.get_sd_card_state`) in Settings
+  and the Readme tab, and exposes a **Format SD card** button (`set_format_sd_card`) when
+  a microSD card is inserted.
 
 ## Plugs / Switches / Dimmers / Bulbs (legacy IOT protocol)
 
@@ -135,15 +138,18 @@ and switches transport automatically.
 [TPAP](docs/PROTOCOL.md#tpap-spake2--aes-128-ccm-on-newer-firmware) — in enough
 detail to write a driver in another language.
 
-Tested camera models: KD110, KC200, KC401, KC420WS, EC71.
+Tested camera models: KD110, KC200, KC401, KC410S, KC420WS, EC70, EC71.
 
 ## Setup
 
 ### Auto-discovery (recommended)
 
 1. Install the plugin.
-2. Open the plugin's page and click **Discover Devices**. Discovery runs only when you
-   click the button — there are no background scans.
+2. Open the plugin's page and click **Discover Devices**. Discovery for new devices runs
+   only when you click the button. If an already-adopted device becomes unreachable (for
+   example, after a router reboot rotates DHCP leases), the plugin automatically runs a
+   throttled **Refresh devices** sweep (5-minute cooldown, latched per device so an
+   unplugged device doesn't cause repeated scans) to pick up rotated IPs.
 3. Every LAN-visible Kasa device appears in the list — cameras, plugs, switches, dimmers,
    and bulbs are all discovered together.
 4. For each device you want to adopt, fill in the adoption form and click adopt:

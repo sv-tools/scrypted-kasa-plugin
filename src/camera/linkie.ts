@@ -46,6 +46,15 @@ export interface KasaPtzPreset {
     name: string;
 }
 
+export interface KasaSdCardState {
+    state: string;
+    detectState?: string;
+    total?: string;
+    used?: string;
+    free?: string;
+    capacity?: string;
+}
+
 // LINKIE2 error codes, the same on KC410S / KC420WS / KD110 firmware.
 // -10008 "Unsupported API call." covers unknown modules as well as unknown methods.
 export const KASA_LINKIE_CAMERA_OFF = -40919;
@@ -410,6 +419,30 @@ export class KasaLinkieClient {
 
     ptzRunToPreset(index: number): Promise<void> {
         return this.command('ptz', 'set_run_to_preset', { index });
+    }
+
+    // MicroSD card status and formatting, under sdCard. Works on both LINKIE2 (2.3.x) and
+    // TPAP (2.4.x). When no card is inserted, `state` is `"no sdcard"`.
+    async getSdCardState(): Promise<KasaSdCardState | undefined> {
+        try {
+            const v = await this.invoke('sdCard', 'get_sd_card_state');
+            if (v?.err_code !== 0 || typeof v.state !== 'string') return undefined;
+            return {
+                state: v.state,
+                detectState: typeof v.detect_state === 'string' ? v.detect_state : undefined,
+                total: typeof v.total === 'string' ? v.total : undefined,
+                used: typeof v.used === 'string' ? v.used : undefined,
+                free: typeof v.free === 'string' ? v.free : undefined,
+                capacity: typeof v.sd_capacity === 'string' ? v.sd_capacity : undefined,
+            };
+        } catch (e) {
+            this.logger?.warn?.('kasa linkie sdCard get_sd_card_state failed:', (e as Error).message);
+            return undefined;
+        }
+    }
+
+    formatSdCard(): Promise<void> {
+        return this.command('sdCard', 'set_format_sd_card');
     }
 
     // The camera's own motion detection, under vod. The firmware wants `timestamp` (Unix

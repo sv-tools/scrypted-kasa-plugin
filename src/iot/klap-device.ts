@@ -11,6 +11,7 @@ import sdk, {
     SettingValue,
 } from '@scrypted/sdk';
 import { StorageSettings } from '@scrypted/sdk/storage-settings';
+import { isStaleIpError, UnreachableCallback } from '../shared/discovery';
 import {
     KLAP_DEFAULT_HTTP_PORT,
     KLAP_DEFAULT_PASSWORD,
@@ -87,9 +88,13 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
     private lastFailoverAt = 0;
     private tpapAuthFailures = 0;
     private tpapAuthBlockedUntil = 0;
+    private unreachableReported = false;
     protected released = false;
 
-    constructor(nativeId: string) {
+    constructor(
+        nativeId: string,
+        private readonly onUnreachable?: UnreachableCallback,
+    ) {
         super(nativeId);
         process.nextTick(() => {
             if (this.released) return;
@@ -107,12 +112,26 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
         return this.tpapAuthBlockedUntil > Date.now();
     }
 
+    clearUnreachable(): void {
+        this.unreachableReported = false;
+    }
+
     resetClient(): void {
         this.cachedClient?.client.destroy();
         this.cachedClient = undefined;
         this.ledSupported = undefined;
         this.tpapAuthFailures = 0;
         this.tpapAuthBlockedUntil = 0;
+        this.unreachableReported = false;
+    }
+
+    private reportIfStaleIp(e: unknown, wrongHostHttp = false): void {
+        if (this.released || this.unreachableReported || !this.onUnreachable) return;
+        if (!wrongHostHttp && !isStaleIpError(e)) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (this.onUnreachable(`${this.name || this.nativeId}: ${msg}`)) {
+            this.unreachableReported = true;
+        }
     }
 
     protected client(): SmartDeviceClient {
@@ -193,20 +212,33 @@ export abstract class KasaKlapDevice extends ScryptedDeviceBase implements OnOff
             const res = await fn(client);
             this.tpapAuthFailures = 0;
             this.tpapAuthBlockedUntil = 0;
+            this.unreachableReported = false;
             return res;
         } catch (e) {
             if (transportBefore === 'TPAP' && e instanceof KlapAuthError) {
                 this.markTpapAuthBlocked(e, client);
                 throw e;
             }
-            if (!this.shouldTryFailover(transportBefore, e)) throw e;
+            if (!this.shouldTryFailover(transportBefore, e)) {
+                this.reportIfStaleIp(e);
+                throw e;
+            }
             const switched = await this.probeAlternateTransport();
-            if (!switched || this.released) throw e;
+            if (!switched || this.released) {
+                // Neither KLAP nor TPAP answered at this IP — e.g. DHCP rotated the device
+                // and another HTTP server now responds with 400/403/404 at the old address.
+                const wrongHostHttp =
+                    e instanceof KlapAuthError &&
+                    (e.statusCode === 400 || e.statusCode === 403 || e.statusCode === 404);
+                this.reportIfStaleIp(e, wrongHostHttp);
+                throw e;
+            }
             const retryClient = this.client();
             try {
                 const res = await fn(retryClient);
                 this.tpapAuthFailures = 0;
                 this.tpapAuthBlockedUntil = 0;
+                this.unreachableReported = false;
                 return res;
             } catch (retryErr) {
                 if (this.storageSettings.values.transport === 'TPAP' && retryErr instanceof KlapAuthError) {
